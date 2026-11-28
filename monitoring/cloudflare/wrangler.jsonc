@@ -55,7 +55,7 @@
         "MONITOR_RECOVERY_BASE_DELAY_SECONDS": "30",
         "MONITOR_RETENTION_SNAPSHOT_DAYS": "14",
         "MONITOR_RETENTION_ALERT_DAYS": "90",
-        "MONITOR_RETENTION_BATCH_SIZE": "250",
+        "MONITOR_RETENTION_BATCH_SIZE": "2000",
         "MONITOR_MAX_PARTIAL_STREAK": "3",
         "TELEGRAM_ALERTS_ENABLED": "false"
       },
@@ -63,7 +63,7 @@
         {
           "binding": "DB",
           "database_name": "weather-monitoring-staging",
-          "database_id": "00000000-0000-0000-0000-000000000002",
+          "database_id": "2e3dfdb2-83b0-4408-b012-578f00250b1a",
           "migrations_dir": "migrations"
         }
       ]

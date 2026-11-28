@@ -11,6 +11,7 @@ interface PendingNotification {
   severity: string;
   stream_id: string;
   details_json: string;
+  event_id: string | null;
   locked_until: string | null;
 }
 
@@ -37,10 +38,11 @@ export async function processNotificationOutbox(db: D1Database, env: Env): Promi
   const maxAttempts = boundedInteger(env.TELEGRAM_MAX_ATTEMPTS, 5, 1, 10);
   const due = await db.prepare(`
     SELECT n.notification_id, n.alert_id, n.transition, n.attempts, n.locked_until,
-      a.alert_type, a.severity, a.stream_id, e.details_json
+      a.alert_type, a.severity, a.stream_id, COALESCE(e.details_json, '{}') AS details_json,
+      e.event_id
     FROM monitoring_notification_outbox n
     JOIN monitoring_alerts a ON a.alert_id = n.alert_id
-    JOIN monitoring_alert_events e ON e.alert_id = a.alert_id AND e.dedupe_key = n.transition
+    LEFT JOIN monitoring_alert_events e ON e.alert_id = a.alert_id AND e.dedupe_key = n.transition
     WHERE (n.state = 'PENDING' AND n.next_attempt_at <= ?)
       OR (n.state = 'SENDING' AND n.locked_until <= ?)
     ORDER BY n.next_attempt_at ASC, n.notification_id ASC LIMIT 1
@@ -48,6 +50,14 @@ export async function processNotificationOutbox(db: D1Database, env: Env): Promi
 
   let processed = 0;
   for (const item of due.results) {
+    if (!item.event_id) {
+      console.error(JSON.stringify({
+        code: "NOTIFICATION_EVENT_MISSING",
+        notificationId: item.notification_id,
+        alertId: item.alert_id,
+        transition: item.transition,
+      }));
+    }
     const claimUntil = new Date(Date.parse(now) + 60_000).toISOString();
     const claimed = await db.prepare(`
       UPDATE monitoring_notification_outbox

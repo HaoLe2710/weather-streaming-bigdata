@@ -17,6 +17,7 @@ interface UnappliedSnapshot {
 
 export interface HeartbeatExecutionSummary {
   heartbeatTargetsChecked: number;
+  heartbeatScanFailed: boolean;
   offlineTargets: number;
   unknownTargets: number;
   snapshotsRecovered: number;
@@ -118,6 +119,7 @@ async function processUnappliedSnapshots(db: D1Database, env: Env): Promise<{ re
 export async function runHeartbeatMonitor(db: D1Database, env: Env): Promise<HeartbeatExecutionSummary> {
   const summary: HeartbeatExecutionSummary = {
     heartbeatTargetsChecked: 0,
+    heartbeatScanFailed: false,
     offlineTargets: 0,
     unknownTargets: 0,
     snapshotsRecovered: 0,
@@ -133,51 +135,61 @@ export async function runHeartbeatMonitor(db: D1Database, env: Env): Promise<Hea
     recoveryErrors: 0,
   };
 
-  // Heartbeat liveness is evaluated before any recoverable backlog. Recovery cannot starve it.
-  const now = await databaseNow(db);
-  const targetLimit = boundedInteger(env.MONITOR_TARGET_SCAN_LIMIT, 5, 1, 250);
-  const targets = await listEnabledTargets(db, targetLimit + 1);
-  if (targets.length > targetLimit) {
-    console.error(JSON.stringify({ code: "TARGET_SCAN_LIMIT_EXCEEDED", configuredLimit: targetLimit }));
-    throw new Error("TARGET_SCAN_LIMIT_EXCEEDED");
-  }
-  const telegramEnabled = env.TELEGRAM_ALERTS_ENABLED === "true";
+  // Heartbeat liveness is evaluated before any recoverable backlog. A bounded
+  // scan failure is reported explicitly, but does not starve independent recovery.
+  try {
+    const now = await databaseNow(db);
+    const targetLimit = boundedInteger(env.MONITOR_TARGET_SCAN_LIMIT, 5, 1, 250);
+    const targets = await listEnabledTargets(db, targetLimit + 1);
+    if (targets.length > targetLimit) {
+      summary.heartbeatScanFailed = true;
+      console.error(JSON.stringify({
+        code: "TARGET_SCAN_LIMIT_EXCEEDED",
+        configuredLimit: targetLimit,
+        observedAtLeast: targetLimit + 1,
+      }));
+    } else {
+      const telegramEnabled = env.TELEGRAM_ALERTS_ENABLED === "true";
+      for (const target of targets) {
+        const state = await getStreamState(db, target.stream_id);
+        const heartbeatState = resolveHeartbeatState(target, state, now);
+        summary.heartbeatTargetsChecked += 1;
 
-  for (const target of targets) {
-    const state = await getStreamState(db, target.stream_id);
-    const heartbeatState = resolveHeartbeatState(target, state, now);
-    summary.heartbeatTargetsChecked += 1;
-
-    if (heartbeatState === "OFFLINE") {
-      summary.offlineTargets += 1;
-      await openAlert(db, {
-        streamId: target.stream_id,
-        alertType: "AGENT_HEARTBEAT_MISSING",
-        severity: "CRITICAL",
-        details: {
-          heartbeatState,
-          lastLiveHeartbeatAt: state?.last_live_heartbeat_at ?? null,
-          timeoutSeconds: target.heartbeat_timeout_seconds,
-          activatedAt: target.activated_at,
-        },
-        telegramEnabled,
-        guard: heartbeatMissingGuard(target.stream_id),
-      });
-    } else if (heartbeatState === "HEALTHY") {
-      await resolveAlert(db, {
-        streamId: target.stream_id,
-        alertType: "AGENT_HEARTBEAT_MISSING",
-        details: {
-          heartbeatState,
-          recoveredBySnapshotId: state?.last_live_snapshot_id ?? null,
-          lastLiveHeartbeatAt: state?.last_live_heartbeat_at ?? null,
-        },
-        telegramEnabled,
-        guard: heartbeatFreshGuard(target.stream_id),
-      });
-    } else if (heartbeatState === "UNKNOWN") {
-      summary.unknownTargets += 1;
+        if (heartbeatState === "OFFLINE") {
+          summary.offlineTargets += 1;
+          await openAlert(db, {
+            streamId: target.stream_id,
+            alertType: "AGENT_HEARTBEAT_MISSING",
+            severity: "CRITICAL",
+            details: {
+              heartbeatState,
+              lastLiveHeartbeatAt: state?.last_live_heartbeat_at ?? null,
+              timeoutSeconds: target.heartbeat_timeout_seconds,
+              activatedAt: target.activated_at,
+            },
+            telegramEnabled,
+            guard: heartbeatMissingGuard(target.stream_id),
+          });
+        } else if (heartbeatState === "HEALTHY") {
+          await resolveAlert(db, {
+            streamId: target.stream_id,
+            alertType: "AGENT_HEARTBEAT_MISSING",
+            details: {
+              heartbeatState,
+              recoveredBySnapshotId: state?.last_live_snapshot_id ?? null,
+              lastLiveHeartbeatAt: state?.last_live_heartbeat_at ?? null,
+            },
+            telegramEnabled,
+            guard: heartbeatFreshGuard(target.stream_id),
+          });
+        } else if (heartbeatState === "UNKNOWN") {
+          summary.unknownTargets += 1;
+        }
+      }
     }
+  } catch {
+    summary.heartbeatScanFailed = true;
+    console.error(JSON.stringify({ code: "HEARTBEAT_SCAN_FAILED" }));
   }
 
   // Each recovery class has its own bounded budget and error accounting. One damaged record

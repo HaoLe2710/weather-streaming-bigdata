@@ -264,6 +264,74 @@ async function runCron(cron = "*/5 * * * *", workerEnv: Env = env) {
   await worker.scheduled({ cron, scheduledTime: Date.now(), noRetry: () => undefined }, workerEnv);
 }
 
+async function seedExpiredSnapshots(count: number, batchKey: string, ageDays: number, streamCount = 5) {
+  const receivedAt = new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000).toISOString();
+  const sequence = JSON.stringify(Array.from({ length: count }, (_, index) => index + 1));
+  await env.DB.prepare(`
+    WITH sequence AS (
+      SELECT CAST(value AS INTEGER) AS n FROM json_each(?1)
+    )
+    INSERT INTO monitoring_snapshots (
+      environment, snapshot_id, stream_id, cohort_id, run_id, source_identity,
+      agent_version, schema_version, collected_at, received_at, collector_status,
+      pipeline_status, quality_status, validation_status, stream_applied,
+      payload_sha256, payload_json, stream_recovery_state
+    )
+    SELECT 'local',
+      'phase2a3-' || ?2 || '-' || printf('%05d', n),
+      printf('%064x', ((n - 1) % ?4) + 1),
+      'phase2a3-retention-cohort',
+      'phase2a3-retention-run',
+      'phase2a3-retention-' || printf('%02d', ((n - 1) % ?4) + 1),
+      'phase2a3-test',
+      1,
+      ?3,
+      ?3,
+      'COMPLETE',
+      'HEALTHY',
+      'PASS',
+      'ACCEPTED',
+      1,
+      printf('%064d', n),
+      '{}',
+      'RECOVERED'
+    FROM sequence
+  `).bind(sequence, batchKey, receivedAt, streamCount).run();
+}
+
+function failNextQueryMatching(db: D1Database, matches: (sql: string) => boolean): D1Database {
+  let failed = false;
+  const wrapStatement = (sql: string, statement: D1PreparedStatement): D1PreparedStatement =>
+    new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") {
+          return (...values: unknown[]) => wrapStatement(sql, target.bind(...values));
+        }
+        if (property === "all" && matches(sql)) {
+          return () => {
+            if (!failed) {
+              failed = true;
+              throw new Error("synthetic D1 query failure");
+            }
+            return target.all();
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (sql: string) => wrapStatement(sql, target.prepare(sql));
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 beforeEach(async () => {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM monitoring_notification_outbox"),
@@ -1200,5 +1268,483 @@ describe("cron, persistence, retention and notifications", () => {
     const result = await cleanupRetainedData(env.DB, env);
     expect(result.snapshots).toBe(1);
     expect((await rows("SELECT snapshot_id FROM monitoring_snapshots")).map((row) => row.snapshot_id)).toEqual([newest.snapshotId]);
+  });
+});
+
+describe("Phase 2A.3 retention and scheduled-work isolation", () => {
+  const retentionEnv = { ...env, MONITOR_RETENTION_BATCH_SIZE: "2000" };
+  const oldDate = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+  it.each([
+    { streamCount: 1, snapshotCount: 288 },
+    { streamCount: 5, snapshotCount: 1_440 },
+  ])("deletes the supported daily arrival for case %#", async ({ streamCount, snapshotCount }) => {
+    await seedExpiredSnapshots(snapshotCount, "capacity-" + streamCount, 16, streamCount);
+    const seeded = await env.DB.prepare(
+      "SELECT COUNT(DISTINCT stream_id) AS stream_count " +
+        "FROM monitoring_snapshots WHERE snapshot_id LIKE ?",
+    ).bind("phase2a3-capacity-" + streamCount + "-%").first<{ stream_count: number }>();
+    expect(seeded?.stream_count).toBe(streamCount);
+
+    const result = await cleanupRetainedData(env.DB, retentionEnv);
+
+    expect(result.snapshots).toBe(snapshotCount);
+    expect(result.snapshotBacklog).toMatchObject({
+      observedRows: 0,
+      capped: false,
+      oldestReceivedAt: null,
+      oldestAgeSeconds: null,
+    });
+  });
+
+  it("catches up after a missed daily cleanup while five streams continue at 5-minute cadence", async () => {
+    await seedExpiredSnapshots(1_440, "missed-day", 16);
+    await seedExpiredSnapshots(1_440, "first-run-arrivals", 15);
+
+    const first = await cleanupRetainedData(env.DB, retentionEnv);
+    expect(first.snapshots).toBe(2_000);
+    expect(first.snapshotBacklog).toMatchObject({ observedRows: 880, capped: false });
+    expect(first.snapshotBacklog.oldestAgeSeconds).toBeGreaterThan(14 * 24 * 60 * 60);
+
+    await seedExpiredSnapshots(1_440, "second-run-arrivals", 15);
+    const second = await cleanupRetainedData(env.DB, retentionEnv);
+    expect(second.snapshots).toBe(2_000);
+    expect(second.snapshotBacklog).toMatchObject({ observedRows: 320, capped: false });
+
+    await seedExpiredSnapshots(1_440, "third-run-arrivals", 15);
+    const third = await cleanupRetainedData(env.DB, retentionEnv);
+    expect(third.snapshots).toBe(1_760);
+    expect(third.snapshotBacklog).toMatchObject({ observedRows: 0, capped: false });
+    expect((await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE snapshot_id LIKE 'phase2a3-%'"))).toHaveLength(0);
+  }, 60_000);
+
+  it("preserves expired snapshots still pending, processing, or failed recovery", async () => {
+    const acceptedStream = await seedRecoveryRows({
+      count: 3,
+      kind: "accepted",
+      sourceIdentity: "phase2a3-protected-accepted",
+    });
+    const accepted = await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE stream_id = ?", acceptedStream);
+    await env.DB.prepare("UPDATE monitoring_snapshots SET received_at = ? WHERE stream_id = ?")
+      .bind(oldDate(20), acceptedStream).run();
+    await env.DB.prepare("UPDATE monitoring_snapshots SET stream_recovery_state = 'PROCESSING' WHERE snapshot_id = ?")
+      .bind(String(accepted[1].snapshot_id)).run();
+    await env.DB.prepare("UPDATE monitoring_snapshots SET stream_recovery_state = 'FAILED' WHERE snapshot_id = ?")
+      .bind(String(accepted[2].snapshot_id)).run();
+
+    const quarantineStream = await seedRecoveryRows({
+      count: 3,
+      kind: "quarantine",
+      reason: "MODEL_CONTRACT_MISMATCH",
+      sourceIdentity: "phase2a3-protected-quarantine",
+    });
+    const quarantines = await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE stream_id = ?", quarantineStream);
+    await env.DB.prepare("UPDATE monitoring_snapshots SET received_at = ? WHERE stream_id = ?")
+      .bind(oldDate(20), quarantineStream).run();
+    await env.DB.prepare("UPDATE monitoring_snapshots SET quarantine_alert_state = 'PROCESSING' WHERE snapshot_id = ?")
+      .bind(String(quarantines[1].snapshot_id)).run();
+    await env.DB.prepare("UPDATE monitoring_snapshots SET quarantine_alert_state = 'FAILED' WHERE snapshot_id = ?")
+      .bind(String(quarantines[2].snapshot_id)).run();
+
+    const result = await cleanupRetainedData(env.DB, retentionEnv);
+
+    expect(result.snapshots).toBe(0);
+    expect(await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE stream_id IN (?, ?) ORDER BY snapshot_id",
+      acceptedStream, quarantineStream)).toHaveLength(6);
+  });
+
+  it("keeps old OPEN alert events and pending notification evidence", async () => {
+    const streamId = "a".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { state: "open" },
+      telegramEnabled: true,
+    });
+    const alert = await env.DB.prepare("SELECT alert_id FROM monitoring_alerts WHERE stream_id = ?")
+      .bind(streamId).first<{ alert_id: string }>();
+    const old = oldDate(91);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE monitoring_alerts SET first_triggered_at = ?, last_observed_at = ? WHERE alert_id = ?")
+        .bind(old, old, alert!.alert_id),
+      env.DB.prepare("UPDATE monitoring_alert_events SET occurred_at = ? WHERE alert_id = ?")
+        .bind(old, alert!.alert_id),
+      env.DB.prepare("UPDATE monitoring_notification_outbox SET created_at = ?, next_attempt_at = ? WHERE alert_id = ?")
+        .bind(old, old, alert!.alert_id),
+    ]);
+
+    const result = await cleanupRetainedData(env.DB, retentionEnv);
+
+    expect(result.events).toBe(0);
+    expect(await rows("SELECT event_id FROM monitoring_alert_events WHERE alert_id = ?", alert!.alert_id)).toHaveLength(1);
+    expect(await rows("SELECT notification_id FROM monitoring_notification_outbox WHERE alert_id = ?", alert!.alert_id)).toHaveLength(1);
+    expect((await rows("SELECT status FROM monitoring_alerts WHERE alert_id = ?", alert!.alert_id))[0].status).toBe("OPEN");
+  });
+
+  it("preserves a pending notification event through retention and permits retry", async () => {
+    const streamId = "b".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { phase: "opened" },
+      telegramEnabled: true,
+    });
+    await resolveAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      details: { phase: "resolved" },
+      telegramEnabled: true,
+    });
+    const alert = await env.DB.prepare("SELECT alert_id FROM monitoring_alerts WHERE stream_id = ?")
+      .bind(streamId).first<{ alert_id: string }>();
+    const old = oldDate(91);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE monitoring_alerts SET first_triggered_at = ?, last_observed_at = ?, resolved_at = ? WHERE alert_id = ?")
+        .bind(old, old, old, alert!.alert_id),
+      env.DB.prepare("UPDATE monitoring_alert_events SET occurred_at = ? WHERE alert_id = ?")
+        .bind(old, alert!.alert_id),
+      env.DB.prepare(`UPDATE monitoring_notification_outbox
+        SET state = CASE WHEN transition = 'OPENED' THEN 'SENT' ELSE 'PENDING' END,
+          created_at = ?, next_attempt_at = ?, locked_until = NULL
+        WHERE alert_id = ?`).bind(old, old, alert!.alert_id),
+    ]);
+
+    const result = await cleanupRetainedData(env.DB, retentionEnv);
+    expect(result.events).toBe(1);
+    expect(await rows("SELECT event_id FROM monitoring_alert_events WHERE alert_id = ? AND dedupe_key = 'RESOLVED'",
+      alert!.alert_id)).toHaveLength(1);
+    expect(await rows("SELECT notification_id FROM monitoring_notification_outbox WHERE alert_id = ? AND state = 'PENDING'",
+      alert!.alert_id)).toHaveLength(1);
+
+    const firstFailure = vi.fn().mockResolvedValue(new Response("unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", firstFailure);
+    const telegramEnv = {
+      ...retentionEnv,
+      TELEGRAM_ALERTS_ENABLED: "true",
+      TELEGRAM_BOT_TOKEN: "test-bot-token",
+      TELEGRAM_CHAT_ID: "-100123",
+    };
+    await processNotificationOutbox(env.DB, telegramEnv);
+    expect(firstFailure).toHaveBeenCalledTimes(1);
+    expect((await rows("SELECT state FROM monitoring_notification_outbox WHERE alert_id = ? AND transition = 'RESOLVED'",
+      alert!.alert_id))[0].state).toBe("PENDING");
+
+    await env.DB.prepare("UPDATE monitoring_notification_outbox SET next_attempt_at = '2000-01-01T00:00:00.000Z' WHERE alert_id = ? AND transition = 'RESOLVED'")
+      .bind(alert!.alert_id).run();
+    const retrySuccess = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", retrySuccess);
+    await processNotificationOutbox(env.DB, telegramEnv);
+
+    expect(retrySuccess).toHaveBeenCalledTimes(1);
+    expect((await rows("SELECT state FROM monitoring_notification_outbox WHERE alert_id = ? AND transition = 'RESOLVED'",
+      alert!.alert_id))[0].state).toBe("SENT");
+    expect(await rows("SELECT event_id FROM monitoring_alert_events WHERE alert_id = ? AND dedupe_key = 'RESOLVED'",
+      alert!.alert_id)).toHaveLength(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("removes resolved alert history only after all events and notifications are terminal and expired", async () => {
+    const streamId = "c".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "WARNING",
+      details: { phase: "opened" },
+      telegramEnabled: true,
+    });
+    await resolveAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      details: { phase: "resolved" },
+      telegramEnabled: true,
+    });
+    const alert = await env.DB.prepare("SELECT alert_id FROM monitoring_alerts WHERE stream_id = ?")
+      .bind(streamId).first<{ alert_id: string }>();
+    const old = oldDate(91);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE monitoring_alerts SET first_triggered_at = ?, last_observed_at = ?, resolved_at = ? WHERE alert_id = ?")
+        .bind(old, old, old, alert!.alert_id),
+      env.DB.prepare("UPDATE monitoring_alert_events SET occurred_at = ? WHERE alert_id = ?")
+        .bind(old, alert!.alert_id),
+      env.DB.prepare(`UPDATE monitoring_notification_outbox
+        SET state = CASE WHEN transition = 'OPENED' THEN 'SENT' ELSE 'FAILED' END,
+          created_at = ?, next_attempt_at = ?, locked_until = NULL
+        WHERE alert_id = ?`).bind(old, old, alert!.alert_id),
+    ]);
+
+    const result = await cleanupRetainedData(env.DB, retentionEnv);
+
+    expect(result.events).toBe(2);
+    expect(result.notifications).toBe(2);
+    expect(result.alerts).toBe(1);
+    expect(await rows("SELECT alert_id FROM monitoring_alerts WHERE alert_id = ?", alert!.alert_id)).toHaveLength(0);
+  });
+
+  it("keeps a notification event while a concurrent claim is SENDING", async () => {
+    const streamId = "d".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { phase: "opened" },
+      telegramEnabled: true,
+    });
+    await resolveAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      details: { phase: "resolved" },
+      telegramEnabled: true,
+    });
+    const alert = await env.DB.prepare("SELECT alert_id FROM monitoring_alerts WHERE stream_id = ?")
+      .bind(streamId).first<{ alert_id: string }>();
+    const old = oldDate(91);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE monitoring_alerts SET first_triggered_at = ?, last_observed_at = ?, resolved_at = ? WHERE alert_id = ?")
+        .bind(old, old, old, alert!.alert_id),
+      env.DB.prepare("UPDATE monitoring_alert_events SET occurred_at = ? WHERE alert_id = ?")
+        .bind(old, alert!.alert_id),
+      env.DB.prepare(`UPDATE monitoring_notification_outbox
+        SET state = CASE WHEN transition = 'OPENED' THEN 'SENT' ELSE 'PENDING' END,
+          created_at = ?, next_attempt_at = ?, locked_until = NULL
+        WHERE alert_id = ?`).bind(old, old, alert!.alert_id),
+    ]);
+
+    let markFetchStarted: (() => void) | undefined;
+    let finishFetch: ((response: Response) => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    const waitingResponse = new Promise<Response>((resolve) => { finishFetch = resolve; });
+    const send = vi.fn(() => {
+      markFetchStarted?.();
+      return waitingResponse;
+    });
+    vi.stubGlobal("fetch", send);
+    const telegramEnv = {
+      ...retentionEnv,
+      TELEGRAM_ALERTS_ENABLED: "true",
+      TELEGRAM_BOT_TOKEN: "test-bot-token",
+      TELEGRAM_CHAT_ID: "-100123",
+    };
+    const processing = processNotificationOutbox(env.DB, telegramEnv);
+
+    try {
+      await fetchStarted;
+      await cleanupRetainedData(env.DB, retentionEnv);
+      expect((await rows("SELECT state FROM monitoring_notification_outbox WHERE alert_id = ? AND transition = 'RESOLVED'",
+        alert!.alert_id))[0].state).toBe("SENDING");
+      expect(await rows("SELECT event_id FROM monitoring_alert_events WHERE alert_id = ? AND dedupe_key = 'RESOLVED'",
+        alert!.alert_id)).toHaveLength(1);
+    } finally {
+      finishFetch?.(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      await processing;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("recovers a legacy pending outbox row even if its transition event is already missing", async () => {
+    const streamId = "e".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "WARNING",
+      details: { reason: "legacy" },
+      telegramEnabled: true,
+    });
+    const alert = await env.DB.prepare("SELECT alert_id FROM monitoring_alerts WHERE stream_id = ?")
+      .bind(streamId).first<{ alert_id: string }>();
+    await env.DB.prepare("DELETE FROM monitoring_alert_events WHERE alert_id = ? AND dedupe_key = 'OPENED'")
+      .bind(alert!.alert_id).run();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const send = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", send);
+
+    await processNotificationOutbox(env.DB, {
+      ...retentionEnv,
+      TELEGRAM_ALERTS_ENABLED: "true",
+      TELEGRAM_BOT_TOKEN: "test-bot-token",
+      TELEGRAM_CHAT_ID: "-100123",
+    });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await rows("SELECT state FROM monitoring_notification_outbox WHERE alert_id = ?", alert!.alert_id))[0].state).toBe("SENT");
+    expect(errors.mock.calls.some(([line]) => String(line).includes("NOTIFICATION_EVENT_MISSING"))).toBe(true);
+    errors.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([0, 1, 5])("scans all enabled targets without overflow at count %i", async (targetCount) => {
+    for (let index = 0; index < targetCount; index += 1) {
+      await seedTarget({ sourceIdentity: "phase2a3-target-" + targetCount + "-" + index });
+    }
+    await expect(runCron("*/5 * * * *", {
+      ...env,
+      MONITOR_TARGET_SCAN_LIMIT: "5",
+    })).resolves.toBeUndefined();
+  });
+
+  it.each([6, 10])("reports target overflow but continues recovery, notification and retention at count %i", async (targetCount) => {
+    const targetIds: string[] = [];
+    for (let index = 0; index < targetCount; index += 1) {
+      targetIds.push(await seedTarget({ sourceIdentity: "phase2a3-overflow-" + targetCount + "-" + index }));
+    }
+    await seedRecoveryRows({
+      count: 1,
+      kind: "accepted",
+      sourceIdentity: "phase2a3-overflow-recovery-" + targetCount,
+      ageSeconds: 0,
+    });
+    await seedExpiredSnapshots(1, "overflow-" + targetCount, 16);
+    await openAlert(env.DB, {
+      streamId: targetIds[0],
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { case: "overflow" },
+      telegramEnabled: true,
+    });
+
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logs = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const send = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await expect(runCron("17 3 * * *", {
+        ...retentionEnv,
+        MONITOR_TARGET_SCAN_LIMIT: "5",
+        TELEGRAM_ALERTS_ENABLED: "true",
+        TELEGRAM_BOT_TOKEN: "test-bot-token",
+        TELEGRAM_CHAT_ID: "-100123",
+      })).rejects.toThrow("SCHEDULED_TASK_FAILED");
+
+      const summaryLine = logs.mock.calls.map(([line]) => String(line))
+        .find((line) => line.includes("SCHEDULED_TASK_SUMMARY"));
+      expect(summaryLine).toBeDefined();
+      const summary = JSON.parse(summaryLine!) as Record<string, any>;
+      expect(summary.heartbeatScanFailed).toBe(true);
+      expect(summary.heartbeatTargetsChecked).toBe(0);
+      expect(summary.failures).toContain("HEARTBEAT_SCAN_FAILED");
+      expect((await rows("SELECT stream_applied FROM monitoring_snapshots WHERE source_identity = ?",
+        "phase2a3-overflow-recovery-" + targetCount))[0].stream_applied).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE snapshot_id LIKE ?",
+        "phase2a3-overflow-" + targetCount + "-%")).length).toBe(0);
+      expect(errors.mock.calls.some(([line]) => String(line).includes("TARGET_SCAN_LIMIT_EXCEEDED"))).toBe(true);
+    } finally {
+      errors.mockRestore();
+      logs.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("continues recovery after a target scan query failure and reports the failed scan", async () => {
+    await seedRecoveryRows({ count: 1, kind: "accepted", sourceIdentity: "phase2a3-scan-query-failure", ageSeconds: 0 });
+    const scanFailureDb = failNextQueryMatching(env.DB, (sql) =>
+      sql.includes("FROM monitoring_targets") && sql.includes("LIMIT ?"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    try {
+      await expect(runCron("*/5 * * * *", { ...env, DB: scanFailureDb }))
+        .rejects.toThrow("SCHEDULED_TASK_FAILED");
+      expect((await rows("SELECT stream_applied FROM monitoring_snapshots WHERE source_identity = ?",
+        "phase2a3-scan-query-failure"))[0].stream_applied).toBe(1);
+      expect(errors.mock.calls.some(([line]) => String(line).includes("HEARTBEAT_SCAN_FAILED"))).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("continues notification and retention work after a snapshot recovery failure", async () => {
+    const streamId = await seedTarget({ sourceIdentity: "phase2a3-recovery-failure-target" });
+    await seedRecoveryRows({
+      count: 1,
+      kind: "accepted",
+      sourceIdentity: "phase2a3-recovery-failure",
+      ageSeconds: 0,
+    });
+    await env.DB.prepare("UPDATE monitoring_snapshots SET payload_json = '{' WHERE source_identity = ?")
+      .bind("phase2a3-recovery-failure").run();
+    await seedExpiredSnapshots(1, "recovery-failure-cleanup", 16);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { case: "recovery failure" },
+      telegramEnabled: true,
+    });
+    const send = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await expect(runCron("17 3 * * *", {
+        ...retentionEnv,
+        TELEGRAM_ALERTS_ENABLED: "true",
+        TELEGRAM_BOT_TOKEN: "test-bot-token",
+        TELEGRAM_CHAT_ID: "-100123",
+      })).rejects.toThrow("SCHEDULED_TASK_FAILED");
+
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((await rows("SELECT stream_applied, stream_recovery_attempts FROM monitoring_snapshots WHERE source_identity = ?",
+        "phase2a3-recovery-failure"))[0]).toMatchObject({ stream_applied: 0, stream_recovery_attempts: 1 });
+      expect((await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE snapshot_id LIKE 'phase2a3-recovery-failure-cleanup-%'")))
+        .toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("continues retention after a notification workflow failure", async () => {
+    const streamId = "f".repeat(64);
+    await seedExpiredSnapshots(1, "notification-failure-cleanup", 16);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { case: "missing telegram config" },
+      telegramEnabled: true,
+    });
+
+    await expect(runCron("17 3 * * *", {
+      ...retentionEnv,
+      TELEGRAM_ALERTS_ENABLED: "true",
+      TELEGRAM_BOT_TOKEN: undefined,
+      TELEGRAM_CHAT_ID: undefined,
+    })).rejects.toThrow("SCHEDULED_TASK_FAILED");
+
+    expect((await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE snapshot_id LIKE 'phase2a3-notification-failure-cleanup-%'")))
+      .toHaveLength(0);
+    expect((await rows("SELECT state FROM monitoring_notification_outbox WHERE state = 'PENDING'"))).toHaveLength(1);
+  });
+
+  it("continues notification delivery after a retention workflow failure", async () => {
+    await seedExpiredSnapshots(1, "retention-failure", 16);
+    const streamId = "9".repeat(64);
+    await openAlert(env.DB, {
+      streamId,
+      alertType: "WATCHDOG_FAILED",
+      severity: "CRITICAL",
+      details: { case: "retention failure" },
+      telegramEnabled: true,
+    });
+    const failingDb = failNextBatchMatching(env.DB, (sql) => sql.includes("DELETE FROM monitoring_snapshots"));
+    const send = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await expect(runCron("17 3 * * *", {
+        ...retentionEnv,
+        DB: failingDb,
+        TELEGRAM_ALERTS_ENABLED: "true",
+        TELEGRAM_BOT_TOKEN: "test-bot-token",
+        TELEGRAM_CHAT_ID: "-100123",
+      })).rejects.toThrow("SCHEDULED_TASK_FAILED");
+
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((await rows("SELECT snapshot_id FROM monitoring_snapshots WHERE snapshot_id LIKE 'phase2a3-retention-failure-%'")))
+        .toHaveLength(1);
+      expect((await rows("SELECT state FROM monitoring_notification_outbox"))[0].state).toBe("SENT");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
