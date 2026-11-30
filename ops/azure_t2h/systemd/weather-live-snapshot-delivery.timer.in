@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll the approved T2H live Delta version for snapshot delivery
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=weather-live-snapshot-delivery.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,26 @@
+[Unit]
+Description=Read-only T2H live snapshot delivery to private Cloudflare R2
+After=docker.service
+
+[Service]
+Type=oneshot
+User=@DEPLOY_USER@
+Group=@DEPLOY_GROUP@
+SupplementaryGroups=docker
+EnvironmentFile=/etc/weather-streaming-t2h-compose.env
+EnvironmentFile=-/etc/weather-live-snapshot-delivery.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DOCKER_CONFIG=/run/weather-live-snapshot-delivery
+RuntimeDirectory=weather-live-snapshot-delivery
+RuntimeDirectoryMode=0700
+WorkingDirectory=@REPO_ROOT@
+ExecStart=/opt/weather-streaming/venvs/weather-live-snapshot-delivery/bin/python -m ops.azure_t2h.live_weather_delivery --repo-root @REPO_ROOT@ --lock-path /run/lock/weather-live-snapshot-delivery.lock --timeout-seconds 900
+TimeoutStartSec=20min
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/run/lock
+RestrictSUIDSGID=true
+LockPersonality=true

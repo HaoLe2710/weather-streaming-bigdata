@@ -69,6 +69,7 @@ results/modeling-t2h/**/weather_forecast_xgboost_t2h*.json
 # Node
 # =========================
 node_modules/
+.wrangler/
 AGENTS.md
 CLAUDE.md
 .claude
