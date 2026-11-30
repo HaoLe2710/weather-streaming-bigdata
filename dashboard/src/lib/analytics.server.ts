@@ -50,7 +50,10 @@ export class AnalyticsSourceUnavailableError extends Error {
   }
 }
 
-export type VerifiedAnalyticsPackage = { manifest: AnalyticsManifest };
+export type VerifiedAnalyticsPackage = {
+  manifest: AnalyticsManifest;
+  manifestBytes: Uint8Array;
+};
 export type AnalyticsObjectReader = (key: string, maxBytes: number) => Promise<Uint8Array>;
 
 function defaultReader(): AnalyticsObjectReader {
@@ -126,7 +129,7 @@ export async function findVerifiedAnalyticsPackage(
   }
   try {
     const manifest = validateManifest(JSON.parse(text(manifestBytes)), EXPECTED_PACKAGE_ID);
-    return { manifest };
+    return { manifest, manifestBytes: manifestBytes.slice() };
   } catch (error) {
     if (error instanceof AnalyticsIntegrityError) throw error;
     throw new AnalyticsIntegrityError("Analytics manifest failed schema validation.");
@@ -198,5 +201,9 @@ export async function readAnalyticsArtifactById(
   if (!pkg) {
     throw new AnalyticsSourceUnavailableError("No verified official cohort package is available.");
   }
+  // The manifest is verified against a frozen package checksum rather than
+  // self-declared in its own artifacts map. Return the exact bytes that passed
+  // checksum and schema validation instead of treating it as a regular artifact.
+  if (artifactName === "manifest.json") return pkg.manifestBytes.slice();
   return readVerifiedArtifact(pkg, artifactName, reader);
 }

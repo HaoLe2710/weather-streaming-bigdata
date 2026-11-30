@@ -68,6 +68,18 @@ describe("Worker analytics R2 adapter", () => {
     );
   });
 
+  it("serves the exact manifest bytes only after frozen checksum and schema validation", async () => {
+    const expectedBytes = fixtureObjects.get(`${PREFIX}/manifest.json`);
+    if (!expectedBytes) throw new Error("official manifest fixture missing");
+
+    const bytes = await readAnalyticsArtifactById(PACKAGE_ID, "manifest.json", readObjectMock);
+
+    expect(bytes).toEqual(expectedBytes);
+    expect(JSON.parse(new TextDecoder().decode(bytes))).toMatchObject({ package_id: PACKAGE_ID });
+    expect(readObjectMock).toHaveBeenCalledTimes(1);
+    expect(readObjectMock).toHaveBeenCalledWith(`${PREFIX}/manifest.json`, 32_768);
+  });
+
   it("serves only allowlisted, integrity-checked artifacts from the frozen package", async () => {
     const bytes = await readAnalyticsArtifactById(
       PACKAGE_ID,
@@ -104,6 +116,9 @@ describe("Worker analytics R2 adapter", () => {
     await expect(loadAnalyticsBootstrap(readObjectMock)).rejects.toBeInstanceOf(
       AnalyticsIntegrityError,
     );
+    await expect(
+      readAnalyticsArtifactById(PACKAGE_ID, "manifest.json", readObjectMock),
+    ).rejects.toBeInstanceOf(AnalyticsIntegrityError);
 
     readObjectMock.mockImplementation(async (key: string) => {
       const value = fixtureObjects.get(key)?.slice();

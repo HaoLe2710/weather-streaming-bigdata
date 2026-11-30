@@ -4,3 +4,5 @@ allowBuilds:
   workerd: true
 minimumReleaseAgeExclude:
   - lucide-react@1.83.0
+overrides:
+  fflate: 0.7.5

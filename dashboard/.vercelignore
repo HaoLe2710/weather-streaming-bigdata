@@ -1,0 +1,11 @@
+.env*
+.next/
+.vercel/
+node_modules/
+.phase3c3-e2e/
+.phase3c4-e2e/
+test-results/
+e2e/
+playwright-report/
+coverage/
+*.tsbuildinfo
