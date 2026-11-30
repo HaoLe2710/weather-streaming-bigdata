@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { type AnalyticsRow, PartitionSchema } from "@/lib/analytics-schema";
 
+const ANALYTICS_ROWS_TIMEOUT_MS = 30_000;
+
 export type AnalyticsRowsState = {
   rows: AnalyticsRow[];
   loading: boolean;
@@ -46,6 +48,11 @@ export function useAnalyticsRows(
     }
 
     const controller = new AbortController();
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ANALYTICS_ROWS_TIMEOUT_MS);
     setState({ rows: [], loading: true, error: null });
     const requests = dates.map(async (date) => {
       const response = await fetch(`/api/analytics/${packageId}/partitions/${date}.json`, {
@@ -65,6 +72,14 @@ export function useAnalyticsRows(
 
     void Promise.all(requests)
       .then((parts) => {
+        if (timedOut) {
+          setState({
+            rows: [],
+            loading: false,
+            error: "Quá thời gian chờ khi đọc package lịch sử đã xác minh.",
+          });
+          return;
+        }
         if (controller.signal.aborted) return;
         const rows = parts.flat();
         const unique = new Set(rows.map((row) => `${row.location_id}|${row.target_time}`));
@@ -73,15 +88,22 @@ export function useAnalyticsRows(
         setState({ rows, loading: false, error: null });
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted && !timedOut) return;
         setState({
           rows: [],
           loading: false,
-          error: error instanceof Error ? error.message : "Không thể nạp dữ liệu chi tiết.",
+          error: timedOut
+            ? "Quá thời gian chờ khi đọc package lịch sử đã xác minh."
+            : error instanceof Error
+              ? error.message
+              : "Không thể nạp dữ liệu chi tiết.",
         });
       });
 
-    return () => controller.abort();
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
   }, [dates, enabled, packageId]);
 
   return state;

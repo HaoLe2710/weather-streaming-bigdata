@@ -61,6 +61,8 @@ import { useAnalyticsRows } from "@/lib/use-analytics-rows";
 
 const HISTORICAL_START_UTC = "2026-10-10T12:00:00Z";
 const HISTORICAL_END_UTC = "2026-10-17T11:00:00Z";
+const DEFERRED_CHART_LOAD_TIMEOUT_MS = 20_000;
+const LIVE_WEATHER_REQUEST_TIMEOUT_MS = 15_000;
 
 type PrimaryTab = "history" | "realtime" | "monitoring";
 type LoadState = "loading" | "ready" | "unavailable";
@@ -309,6 +311,12 @@ function DeferredWeatherChart({ request }: { request: WeatherStreamChartRequest 
     return () => {
       active = false;
     };
+  }, [Chart, loadFailed, visible]);
+
+  useEffect(() => {
+    if (!visible || Chart || loadFailed) return;
+    const timeout = window.setTimeout(() => setLoadFailed(true), DEFERRED_CHART_LOAD_TIMEOUT_MS);
+    return () => window.clearTimeout(timeout);
   }, [Chart, loadFailed, visible]);
 
   return (
@@ -840,6 +848,18 @@ function LiveExperience({
       {loadState === "loading" && !envelope && (
         <div className="ws-inline-state" role="status">
           <LoaderCircle className="ws-spin" size={18} /> Đang đọc snapshot dự báo đã xác minh…
+        </div>
+      )}
+      {loadState === "unavailable" && !envelope && (
+        <div className="ws-alert-banner is-error" role="status">
+          <CircleAlert size={18} />
+          <div>
+            <strong>Không đọc được snapshot live</strong>
+            <span>
+              Nguồn không phản hồi trong thời gian chờ hoặc trả lỗi. Không có forecast nào được tự
+              tạo.
+            </span>
+          </div>
         </div>
       )}
       {envelope?.state === "UNAVAILABLE" && (
@@ -1556,6 +1576,8 @@ export function WeatherStreamApp() {
   const [monitoringReadAt, setMonitoringReadAt] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const liveEnvelopeRef = useRef<LiveWeatherEnvelope | null>(null);
+  const liveRequestGenerationRef = useRef(0);
+  const liveRequestControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -1615,18 +1637,42 @@ export function WeatherStreamApp() {
   }, [activeTab, isPlaying, prefersReducedMotion]);
 
   const refreshLive = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
+    liveRequestControllerRef.current?.abort();
+    const requestController = new AbortController();
+    const requestGeneration = ++liveRequestGenerationRef.current;
+    liveRequestControllerRef.current = requestController;
+    const abortForTabChange = () => requestController.abort();
+    signal?.addEventListener("abort", abortForTabChange, { once: true });
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      requestController.abort();
+    }, LIVE_WEATHER_REQUEST_TIMEOUT_MS);
     setLiveRefreshing(true);
     setLiveState((current) => (liveEnvelopeRef.current ? current : "loading"));
     try {
       const [forecastResponse, diagnosticsResponse] = await Promise.all([
-        fetch("/api/live-weather", { cache: "no-store", signal }),
-        fetch("/api/live-weather/diagnostics", { cache: "no-store", signal }),
+        fetch("/api/live-weather", { cache: "no-store", signal: requestController.signal }),
+        fetch("/api/live-weather/diagnostics", {
+          cache: "no-store",
+          signal: requestController.signal,
+        }),
       ]);
       const forecastBody: unknown = await forecastResponse.json();
       const parsedEnvelope = LiveWeatherEnvelopeSchema.parse(forecastBody);
       if (!forecastResponse.ok && parsedEnvelope.state !== "UNAVAILABLE") {
         throw new Error("LIVE_WEATHER_API_UNAVAILABLE");
       }
+      if (requestGeneration !== liveRequestGenerationRef.current) return;
+      if (timedOut) {
+        liveEnvelopeRef.current = null;
+        setLiveEnvelope(null);
+        setLiveDiagnostics(null);
+        setLiveState("unavailable");
+        return;
+      }
+      if (requestController.signal.aborted) return;
       liveEnvelopeRef.current = parsedEnvelope;
       setLiveEnvelope(parsedEnvelope);
       if (diagnosticsResponse.ok) {
@@ -1639,13 +1685,20 @@ export function WeatherStreamApp() {
       }
       setLiveState(parsedEnvelope.state === "UNAVAILABLE" ? "unavailable" : "ready");
     } catch {
-      if (signal?.aborted) return;
+      if (signal?.aborted || requestGeneration !== liveRequestGenerationRef.current) return;
       liveEnvelopeRef.current = null;
       setLiveEnvelope(null);
       setLiveDiagnostics(null);
       setLiveState("unavailable");
     } finally {
-      if (!signal?.aborted) setLiveRefreshing(false);
+      window.clearTimeout(timeout);
+      signal?.removeEventListener("abort", abortForTabChange);
+      if (liveRequestControllerRef.current === requestController) {
+        liveRequestControllerRef.current = null;
+      }
+      if (!signal?.aborted && requestGeneration === liveRequestGenerationRef.current) {
+        setLiveRefreshing(false);
+      }
     }
   }, []);
 
@@ -1653,9 +1706,11 @@ export function WeatherStreamApp() {
     if (activeTab !== "realtime") return;
     const controller = new AbortController();
     void refreshLive(controller.signal);
-    const timer = window.setInterval(() => void refreshLive(), 60_000);
+    const timer = window.setInterval(() => void refreshLive(controller.signal), 60_000);
     return () => {
       controller.abort();
+      liveRequestControllerRef.current?.abort();
+      liveRequestGenerationRef.current += 1;
       window.clearInterval(timer);
     };
   }, [activeTab, refreshLive]);

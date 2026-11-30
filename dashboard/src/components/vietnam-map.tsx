@@ -1,8 +1,8 @@
 "use client";
 
 import { Minus, Plus, RotateCcw, Search } from "lucide-react";
-import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
-import { useMemo, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProvinceGeometry, ProvinceMapLocation } from "@/lib/province-map";
 
 const WIDTH = 700;
@@ -145,6 +145,7 @@ export function VietnamMap({
     x: number;
     y: number;
   } | null>(null);
+  const mapRef = useRef<SVGSVGElement>(null);
 
   const mainProject = useMemo(() => createProject(MAIN_FRAME), []);
   const islandProject = useMemo(() => createProject(ISLAND_FRAME), []);
@@ -200,18 +201,27 @@ export function VietnamMap({
     setCamera((current) => zoomAt(current, current.scale * (direction === 1 ? 1.25 : 0.8), center));
   };
 
-  const onWheel = (event: ReactWheelEvent<SVGSVGElement>) => {
-    event.preventDefault();
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const pointerX = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
-    const pointerY = ((event.clientY - bounds.top) / bounds.height) * HEIGHT;
-    setCamera((current) => {
-      return zoomAt(current, current.scale * (event.deltaY < 0 ? 1.1 : 0.91), {
-        x: pointerX,
-        y: pointerY,
-      });
-    });
-  };
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const bounds = map.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+      const pointerX = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
+      const pointerY = ((event.clientY - bounds.top) / bounds.height) * HEIGHT;
+      setCamera((current) =>
+        zoomAt(current, current.scale * (event.deltaY < 0 ? 1.1 : 0.91), {
+          x: pointerX,
+          y: pointerY,
+        }),
+      );
+    };
+
+    map.addEventListener("wheel", onWheel, { passive: false });
+    return () => map.removeEventListener("wheel", onWheel);
+  }, []);
 
   const onPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
     const target = event.target;
@@ -319,12 +329,12 @@ export function VietnamMap({
           <div className="ws-map-visual">
             {/* biome-ignore lint/a11y/useSemanticElements: The SVG group wraps interactive province paths and keeps their geographic shapes intact. */}
             <svg
+              ref={mapRef}
               className="ws-vietnam-map"
               viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
               role="group"
               aria-label="Bản đồ tương tác 63 tỉnh, thành theo địa giới trước năm 2025"
               data-map-zoom={camera.scale.toFixed(2)}
-              onWheel={onWheel}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerEnd}

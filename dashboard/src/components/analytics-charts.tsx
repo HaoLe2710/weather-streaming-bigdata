@@ -2,8 +2,11 @@
 
 import type { EChartsOption } from "echarts";
 import dynamic from "next/dynamic";
+import { useCallback, useEffect, useState } from "react";
 import { formatNumber, formatUtc } from "@/lib/analytics";
 import type { AnalyticsBootstrap, AnalyticsRow, LocationRecord } from "@/lib/analytics-schema";
+
+const CHART_INITIALIZATION_TIMEOUT_MS = 20_000;
 
 const EChart = dynamic(() => import("echarts-for-react"), {
   ssr: false,
@@ -65,6 +68,22 @@ export function ChartPanel({
           textStyle: { color: "#8795a5", fontSize: 12, fontWeight: 500 },
         },
       };
+  const [chartReady, setChartReady] = useState(false);
+  const [chartTimedOut, setChartTimedOut] = useState(false);
+  const markChartReady = useCallback(() => {
+    setChartReady(true);
+    setChartTimedOut(false);
+  }, []);
+
+  useEffect(() => {
+    if (chartReady) return;
+    const timeout = window.setTimeout(
+      () => setChartTimedOut(true),
+      CHART_INITIALIZATION_TIMEOUT_MS,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [chartReady]);
+
   return (
     <section className={`panel ${className}`}>
       <div className="panel-head">
@@ -75,14 +94,20 @@ export function ChartPanel({
         {action && <div className="panel-action">{action}</div>}
       </div>
       <div className={height}>
-        <EChart
-          option={visibleOption}
-          onEvents={onEvents}
-          style={{ height: "100%", width: "100%" }}
-          notMerge
-          lazyUpdate
-          opts={{ renderer: "canvas" }}
-        />
+        {chartTimedOut ? (
+          <div className="chart-loading" role="status">
+            Không thể khởi tạo biểu đồ. Dữ liệu vẫn được giữ nguyên; vui lòng thử tải lại trang.
+          </div>
+        ) : (
+          <EChart
+            option={visibleOption}
+            onEvents={onEvents}
+            onChartReady={markChartReady}
+            style={{ height: "100%", width: "100%" }}
+            notMerge
+            opts={{ renderer: "canvas" }}
+          />
+        )}
       </div>
       <p className="chart-alt">Mô tả dữ liệu: {alt}</p>
     </section>

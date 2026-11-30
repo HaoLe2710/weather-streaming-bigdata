@@ -1,6 +1,7 @@
 "use client";
 
 import type { EChartsOption } from "echarts";
+import { useMemo } from "react";
 import {
   ChartPanel,
   hourlyErrorOption,
@@ -15,6 +16,10 @@ export type WeatherStreamChartRequest =
   | { kind: "history-hourly"; rows: AnalyticsRow[] }
   | { kind: "history-locations"; rows: AnalyticsRow[]; locations: LocationRecord[] }
   | { kind: "live-timeline"; forecasts: LiveWeatherForecast[]; locationName: string };
+
+const EMPTY_ROWS: AnalyticsRow[] = [];
+const EMPTY_LOCATIONS: LocationRecord[] = [];
+const EMPTY_FORECASTS: LiveWeatherForecast[] = [];
 
 function liveForecastOption(forecasts: LiveWeatherForecast[]): EChartsOption {
   const ordered = [...forecasts].sort(
@@ -68,12 +73,22 @@ function liveForecastOption(forecasts: LiveWeatherForecast[]): EChartsOption {
 }
 
 export function WeatherStreamChart(request: WeatherStreamChartRequest) {
+  const rows = "rows" in request ? request.rows : EMPTY_ROWS;
+  const locations = request.kind === "history-locations" ? request.locations : EMPTY_LOCATIONS;
+  const forecasts = request.kind === "live-timeline" ? request.forecasts : EMPTY_FORECASTS;
+  const option = useMemo(() => {
+    if (request.kind === "history-timeline") return temperatureTimelineOption(rows);
+    if (request.kind === "history-hourly") return hourlyErrorOption(rows);
+    if (request.kind === "history-locations") return locationSkillOption(rows, locations);
+    return liveForecastOption(forecasts);
+  }, [request.kind, rows, locations, forecasts]);
+
   if (request.kind === "history-timeline") {
     return (
       <ChartPanel
         title={`Diễn biến nhiệt độ · ${request.locationName}`}
         subtitle="Các điểm là giờ mục tiêu thật trong cohort; không nội suy khoảng trống. Reference là dự báo ECMWF IFS, không phải đo tại trạm."
-        option={temperatureTimelineOption(request.rows)}
+        option={option}
         className="ws-chart-shell"
         height="ws-chart-box"
         alt="Biểu đồ dự báo XGBoost, Persistence và reference ECMWF IFS theo giờ đã đánh giá"
@@ -86,7 +101,7 @@ export function WeatherStreamChart(request: WeatherStreamChartRequest) {
       <ChartPanel
         title="Sai số trung bình theo giờ"
         subtitle="So sánh XGBoost và Persistence trên cùng các target hour."
-        option={hourlyErrorOption(request.rows)}
+        option={option}
         className="ws-chart-shell panel"
         height="ws-chart-box"
         alt="MAE theo giờ của XGBoost và Persistence trong cohort lịch sử"
@@ -99,7 +114,7 @@ export function WeatherStreamChart(request: WeatherStreamChartRequest) {
       <ChartPanel
         title="So sánh theo địa điểm"
         subtitle="Tối đa 18 địa điểm có kết quả; mỗi thanh thể hiện MAE thực tế."
-        option={locationSkillOption(request.rows, request.locations)}
+        option={option}
         className="ws-chart-shell panel"
         height="ws-chart-box"
         alt="MAE XGBoost và Persistence theo địa điểm trong cohort lịch sử"
@@ -111,7 +126,7 @@ export function WeatherStreamChart(request: WeatherStreamChartRequest) {
     <ChartPanel
       title={`Lịch sử target T+2h · ${request.locationName}`}
       subtitle="Mỗi điểm tương ứng một target time thực trong snapshot. Không nội suy hoặc ngoại suy dữ liệu còn thiếu."
-      option={liveForecastOption(request.forecasts)}
+      option={option}
       className="ws-chart-shell"
       height="ws-chart-box"
       alt="Các forecast T+2h đã xác minh theo target time thực"

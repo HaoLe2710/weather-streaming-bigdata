@@ -274,3 +274,254 @@ test("shows stale source freshness without claiming the pipeline stopped", async
   await page.evaluate(() => window.scrollTo(0, 0));
   await captureVisual(page, "desktop-realtime-stale");
 });
+
+test("keeps chart hover stable while province and timeline data change", async ({ page }) => {
+  const pageErrors: string[] = [];
+  const consoleWarnings: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+  page.on("console", (message) => {
+    if (message.type() === "warning" || message.type() === "error") {
+      consoleWarnings.push(message.text());
+    }
+  });
+
+  await page.setViewportSize({ width: 1440, height: 2600 });
+  await mockOfficialAnalyticsPackage(page);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(page.locator('[data-map-feature="true"]')).toHaveCount(63);
+
+  const chartSection = page.locator(".ws-chart-section");
+  await chartSection.scrollIntoViewIfNeeded();
+  const timelineChart = page.locator(".ws-chart-box canvas").first();
+  await expect(timelineChart).toBeVisible({ timeout: 15_000 });
+
+  const hoverChart = async (chart: import("@playwright/test").Locator) => {
+    const bounds = await chart.boundingBox();
+    expect(bounds).not.toBeNull();
+    if (!bounds) return;
+    for (const yRatio of [0.3, 0.5, 0.7]) {
+      for (let step = 0; step <= 16; step += 1) {
+        const x = bounds.x + 48 + ((bounds.width - 96) * step) / 16;
+        const y = bounds.y + bounds.height * yRatio;
+        await page.mouse.move(x, y);
+      }
+    }
+  };
+
+  await hoverChart(timelineChart);
+
+  const chartBounds = await timelineChart.boundingBox();
+  const mapBounds = await page.locator(".ws-vietnam-map").first().boundingBox();
+  expect(chartBounds).not.toBeNull();
+  expect(mapBounds).not.toBeNull();
+  expect(mapBounds?.y).toBeGreaterThanOrEqual(0);
+  expect((mapBounds?.y ?? 0) + (mapBounds?.height ?? 0)).toBeLessThan(2600);
+  const provinceIds = await page.locator('[data-map-feature="true"]').evaluateAll((features) =>
+    features
+      .map((feature) => feature.getAttribute("data-location-id"))
+      .filter((locationId): locationId is string => locationId !== null)
+      .slice(0, 12),
+  );
+  for (const [index, locationId] of provinceIds.entries()) {
+    await page.locator(`[data-map-feature="true"][data-location-id="${locationId}"]`).focus();
+    await page.keyboard.press("Enter");
+    if (chartBounds) {
+      await page.mouse.move(chartBounds.x + 80 + (index % 5) * 25, chartBounds.y + 130);
+    }
+  }
+
+  const slider = page.getByLabel("Giờ lịch sử");
+  await slider.press("ArrowRight");
+  await slider.press("End");
+  await slider.press("Home");
+
+  const hanoi = page.locator('[data-map-feature="true"][data-location-id="VN_HANOI"]');
+  await hanoi.focus();
+  await hanoi.press("Enter");
+  await expect(page.locator("#ws-selected-title")).toHaveText("Hà Nội");
+  await chartSection.scrollIntoViewIfNeeded();
+  await expect(timelineChart).toBeVisible();
+  await hoverChart(timelineChart);
+
+  const comparison = page.locator(".ws-model-details");
+  const summary = comparison.locator(":scope > summary");
+  await summary.click();
+  const comparisonGrid = page.locator(".ws-comparison-grid");
+  await comparisonGrid.scrollIntoViewIfNeeded();
+  const comparisonCharts = comparisonGrid.locator("canvas");
+  await expect(comparisonCharts).toHaveCount(2, { timeout: 15_000 });
+  for (const chart of await comparisonCharts.all()) await hoverChart(chart);
+
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    await summary.click();
+    await expect(comparisonGrid).toBeHidden();
+    await summary.click();
+    await comparisonGrid.scrollIntoViewIfNeeded();
+    await expect(comparisonGrid.locator("canvas")).toHaveCount(2, { timeout: 15_000 });
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await comparisonGrid.scrollIntoViewIfNeeded();
+  for (const chart of await comparisonGrid.locator("canvas").all()) await hoverChart(chart);
+
+  await page.getByRole("tab", { name: "Realtime" }).click();
+  await expect(page.getByRole("tabpanel")).toBeVisible();
+  await page.getByRole("tab", { name: "168 giờ" }).click();
+  await expect(page.getByRole("tabpanel")).toBeVisible();
+
+  expect(pageErrors, "unexpected uncaught browser exceptions").toEqual([]);
+  expect(
+    consoleWarnings.filter((message) =>
+      /Unable to preventDefault inside passive event listener invocation/u.test(message),
+    ),
+    "passive wheel listener warnings",
+  ).toEqual([]);
+  expect(consoleWarnings, "unexpected browser console warnings/errors").toEqual([]);
+});
+
+test("ignores a lazy chart import that completes after switching tabs", async ({ page }) => {
+  const pageErrors: string[] = [];
+  const delayedChunks: string[] = [];
+  let chunkRequestObserved = false;
+  page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mockOfficialAnalyticsPackage(page);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("tab", { name: "168 giờ" })).toBeVisible();
+
+  await page.route("**/_next/static/chunks/**", async (route) => {
+    if (route.request().resourceType() === "script") {
+      delayedChunks.push(route.request().url());
+      chunkRequestObserved = true;
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+    }
+    await route.continue();
+  });
+
+  await page.locator(".ws-chart-section").scrollIntoViewIfNeeded();
+  await expect.poll(() => chunkRequestObserved, { timeout: 5_000 }).toBe(true);
+  await page.getByRole("tab", { name: "Realtime" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Thời tiết mới nhất trên toàn Việt Nam" }),
+  ).toBeVisible();
+  await page.waitForTimeout(1_400);
+
+  await page.getByRole("tab", { name: "168 giờ" }).click();
+  await page.locator(".ws-chart-section").scrollIntoViewIfNeeded();
+  await expect(page.locator(".ws-chart-box canvas").first()).toBeVisible({ timeout: 15_000 });
+  expect(delayedChunks.length).toBeGreaterThan(0);
+  expect(pageErrors, "unexpected uncaught browser exceptions").toEqual([]);
+});
+
+test("zooms the map with a non-passive wheel listener while preserving page scrolling", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  const consoleWarnings: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+  page.on("console", (message) => {
+    if (message.type() === "warning" || message.type() === "error") {
+      consoleWarnings.push(message.text());
+    }
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mockOfficialAnalyticsPackage(page);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const map = page.locator(".ws-vietnam-map").first();
+  await expect(map).toBeVisible();
+  await page.getByRole("tab", { name: "Realtime" }).click();
+  await page.getByRole("tab", { name: "168 giờ" }).click();
+  await map.scrollIntoViewIfNeeded();
+
+  const scrollBeforeMapWheel = await page.evaluate(() => window.scrollY);
+  await map.hover();
+  await page.mouse.wheel(0, -240);
+  await expect(map).toHaveAttribute("data-map-zoom", "1.10");
+  expect(await page.evaluate(() => window.scrollY)).toBe(scrollBeforeMapWheel);
+
+  const mapBounds = await map.boundingBox();
+  const geography = map.locator(".ws-map-geography");
+  const transformBeforeDrag = await geography.getAttribute("transform");
+  expect(mapBounds).not.toBeNull();
+  if (mapBounds) {
+    await page.mouse.move(mapBounds.x + 8, mapBounds.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(mapBounds.x + 48, mapBounds.y + 38, { steps: 4 });
+    await page.mouse.up();
+  }
+  await expect(geography).not.toHaveAttribute("transform", transformBeforeDrag ?? "");
+  expect(await map.evaluate((element) => getComputedStyle(element).touchAction)).toBe("none");
+
+  await page.mouse.move(12, 12);
+  await page.mouse.wheel(0, 500);
+  await expect
+    .poll(() => page.evaluate(() => window.scrollY))
+    .toBeGreaterThan(scrollBeforeMapWheel);
+
+  expect(pageErrors, "unexpected uncaught browser exceptions").toEqual([]);
+  expect(consoleWarnings, "unexpected browser console warnings/errors").toEqual([]);
+});
+
+test("ends failed historical and live loads in explicit states", async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+  await mockOfficialAnalyticsPackage(page);
+  await page.route(`**/api/analytics/${PACKAGE_ID}/partitions/*.json`, (route) =>
+    route.fulfill({ status: 503, contentType: "application/json", body: "{}" }),
+  );
+  await page.route("**/api/live-weather", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({
+        state: "UNAVAILABLE",
+        source_mode: "R2",
+        received_at_utc: "2026-11-29T00:00:00.000Z",
+        reason: "SNAPSHOT_NOT_PUBLISHED",
+      }),
+    }),
+  );
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".ws-selected-temperature strong")).toHaveText("Không khả dụng", {
+    timeout: 15_000,
+  });
+  await expect(page.getByText("Đang nạp dữ liệu biểu đồ đã xác minh…")).toHaveCount(0);
+
+  await page.getByRole("tab", { name: "Realtime" }).click();
+  await expect(page.getByText("Chưa có snapshot live khả dụng")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Đang đọc snapshot dự báo đã xác minh…")).toHaveCount(0);
+  expect(pageErrors, "unexpected uncaught browser exceptions").toEqual([]);
+});
+
+test("turns a stalled live forecast request into an explicit unavailable state", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+  await mockOfficialAnalyticsPackage(page);
+  await page.route("**/api/live-weather", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 16_000));
+    try {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          state: "UNAVAILABLE",
+          source_mode: "R2",
+          received_at_utc: "2026-11-29T00:00:00.000Z",
+          reason: "SNAPSHOT_NOT_PUBLISHED",
+        }),
+      });
+    } catch {
+      // The client timeout may already have cancelled this deliberately delayed request.
+    }
+  });
+
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await page.getByRole("tab", { name: "Realtime" }).click();
+  await expect(page.getByText("Đang đọc snapshot dự báo đã xác minh…")).toBeVisible();
+  await expect(page.getByText("Không đọc được snapshot live")).toBeVisible({ timeout: 18_000 });
+  await expect(page.getByText("Đang đọc snapshot dự báo đã xác minh…")).toHaveCount(0);
+  expect(pageErrors, "unexpected uncaught browser exceptions").toEqual([]);
+});
