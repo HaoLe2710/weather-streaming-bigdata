@@ -4,10 +4,20 @@ import { LiveWeatherPanel } from "@/components/live-weather-panel";
 import { LIVE_WEATHER_RUN_ID, LIVE_WEATHER_TOPIC } from "@/lib/live-weather-schema";
 
 const unavailableR2 = {
+  schema_version: "weather-live-forecast-v2-response/v2",
   state: "UNAVAILABLE",
   source_mode: "R2",
   received_at_utc: "2026-11-29T06:00:00.000Z",
   reason: "R2_CREDENTIALS_NOT_CONFIGURED",
+  snapshot: null,
+  summary: null,
+  freshness: null,
+  integrity: {
+    state: "UNKNOWN",
+    pointer_sha256: null,
+    manifest_sha256: null,
+    summary_sha256: null,
+  },
 };
 
 const staleEnvelope = {
@@ -88,6 +98,109 @@ const staleEnvelope = {
   },
 };
 
+const locationIds = Array.from(
+  { length: 63 },
+  (_, index) => `loc-${String(index + 1).padStart(2, "0")}`,
+);
+const staleSummary = {
+  schema_version: "weather-live-forecast-summary/v2",
+  run_id: LIVE_WEATHER_RUN_ID,
+  source_delta_table_version: 3,
+  delta_commit_at_utc: "2026-11-29T04:55:00.000000Z",
+  exported_at_utc: "2026-11-29T05:00:00.000000Z",
+  total_historical_forecast_count: 1,
+  location_ids: locationIds,
+  latest_cycle: {
+    feature_time_utc: "2026-11-29T04:50:00.000000Z",
+    target_time_utc: "2026-11-29T06:50:00.000000Z",
+    state: "INCOMPLETE",
+    expected_location_count: 63,
+    observed_location_count: 1,
+    forecasts: staleEnvelope.snapshot.forecasts,
+  },
+  source: {
+    topic: LIVE_WEATHER_TOPIC,
+    provider: "Open-Meteo",
+    provider_model: "ecmwf_ifs",
+    provider_endpoint: "https://api.open-meteo.com/v1/forecast",
+    reference_semantics: "modeled provider forecast; not station observations",
+    execution_origin: "LIVE_PROSPECTIVE",
+  },
+  model_contract: staleEnvelope.snapshot.model_contract,
+  freshness: {
+    max_age_seconds: 5400,
+    latest_source_timestamp_utc: "2026-11-29T04:50:00.000000Z",
+    latest_source_retrieved_at_utc: "2026-11-29T04:51:00.000000Z",
+    source_age_seconds_at_export: 600,
+    source_retrieval_age_seconds_at_export: 540,
+    state_at_export: "FRESH",
+  },
+};
+
+const staleV2 = {
+  schema_version: "weather-live-forecast-v2-response/v2",
+  state: "STALE",
+  source_mode: "R2",
+  received_at_utc: "2026-11-29T06:30:00.000Z",
+  reason: "SOURCE_AGE_EXCEEDS_CONFIGURED_THRESHOLD",
+  snapshot: {
+    snapshot_id: `delta-v3-${"c".repeat(20)}`,
+    delta_table_version: 3,
+    delta_commit_at_utc: "2026-11-29T04:55:00.000000Z",
+    snapshot_exported_at_utc: "2026-11-29T05:00:00.000000Z",
+    pointer_published_at_utc: "2026-11-29T05:01:00.000000Z",
+    historical_forecast_count: 1,
+  },
+  summary: staleSummary,
+  freshness: {
+    max_age_seconds: 5400,
+    source_age_seconds: 6000,
+    source_retrieval_age_seconds: 5940,
+    delta_commit_age_seconds: 5700,
+    snapshot_age_seconds: 5401,
+  },
+  integrity: {
+    state: "PASS",
+    pointer_sha256: "c".repeat(64),
+    manifest_sha256: "b".repeat(64),
+    summary_sha256: "d".repeat(64),
+  },
+};
+
+const timelineResponse = {
+  schema_version: "weather-live-timeline-response/v2",
+  run_id: LIVE_WEATHER_RUN_ID,
+  snapshot_id: `delta-v3-${"c".repeat(20)}`,
+  delta_table_version: 3,
+  location_id: "loc-01",
+  historical_record_count: 1,
+  delivered_record_count: 1,
+  record_limit: 64,
+  next_cursor: null,
+  forecasts: staleEnvelope.snapshot.forecasts,
+  integrity: {
+    state: "PASS",
+    manifest_sha256: "b".repeat(64),
+    index_root_sha256: "e".repeat(64),
+    page_sha256: "f".repeat(64),
+  },
+};
+
+function mockLiveResponses(summary: unknown) {
+  vi.mocked(fetch).mockImplementation(async (input) => {
+    const url = String(input);
+    const body = url.includes("/bounded/timeline")
+      ? timelineResponse
+      : url.endsWith("/diagnostics")
+        ? {}
+        : summary;
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+}
+
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn());
 });
@@ -99,29 +212,19 @@ afterEach(() => {
 
 describe("LiveWeatherPanel delivery status", () => {
   test("renders an R2 credential failure without claiming source freshness", async () => {
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(JSON.stringify(unavailableR2), {
-        status: 503,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    mockLiveResponses(unavailableR2);
     render(<LiveWeatherPanel />);
 
-    expect(await screen.findByText(/R2 source chưa được cấu hình credentials/)).toBeInTheDocument();
-    expect(screen.getByText(/UNAVAILABLE · Chưa có snapshot live khả dụng/)).toBeInTheDocument();
+    expect(await screen.findByText(/R2 reader chưa được cấu hình credentials/)).toBeInTheDocument();
+    expect(screen.getByText(/UNAVAILABLE · Chưa có V2 snapshot khả dụng/)).toBeInTheDocument();
   });
 
   test("shows R2 source mode and marks an old snapshot STALE", async () => {
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(JSON.stringify(staleEnvelope), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    mockLiveResponses(staleV2);
     render(<LiveWeatherPanel />);
 
     expect(
-      await screen.findByText(/STALE · Snapshot hoặc nguồn dữ liệu đã quá 90 phút/),
+      await screen.findByText(/STALE · Source hoặc snapshot vượt ngưỡng freshness hiện hành/),
     ).toBeInTheDocument();
     expect(screen.getByText("R2")).toBeInTheDocument();
     expect(screen.getByText("1.7 giờ")).toBeInTheDocument();

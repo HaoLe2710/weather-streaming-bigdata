@@ -1,15 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type LiveWeatherObservability,
   LiveWeatherObservabilitySchema,
 } from "@/lib/live-weather-observability-schema";
+import type { LiveWeatherForecast } from "@/lib/live-weather-schema";
 import {
-  type LiveWeatherEnvelope,
-  LiveWeatherEnvelopeSchema,
-  type LiveWeatherForecast,
-} from "@/lib/live-weather-schema";
+  type LiveWeatherV2SummaryResponse,
+  LiveWeatherV2SummaryResponseSchema,
+  type LiveWeatherV2TimelineResponse,
+  LiveWeatherV2TimelineResponseSchema,
+} from "@/lib/live-weather-v2-schema";
 
 function formatUtc(value: string | null): string {
   if (!value) return "—";
@@ -54,10 +56,11 @@ function formatCountdown(target: string, nowMs: number): string {
   return hours ? `Còn ${hours} giờ ${minutes} phút đến target` : `Còn ${minutes} phút đến target`;
 }
 
-function statusLabel(state: LiveWeatherEnvelope["state"]): string {
+function statusLabel(state: LiveWeatherV2SummaryResponse["state"]): string {
   if (state === "FRESH") return "FRESH";
   if (state === "STALE") return "STALE";
   if (state === "EMPTY") return "EMPTY";
+  if (state === "UNKNOWN") return "UNKNOWN";
   return "UNAVAILABLE";
 }
 
@@ -87,6 +90,13 @@ function reasonLabel(reason: string): string {
   const labels: Record<string, string> = {
     SOURCE_AGE_EXCEEDS_5400_SECONDS: "Nguồn dữ liệu vượt ngưỡng freshness 90 phút.",
     SNAPSHOT_AGE_EXCEEDS_5400_SECONDS: "Snapshot chưa được xuất lại trong 90 phút.",
+    SOURCE_AGE_EXCEEDS_CONFIGURED_THRESHOLD: "Dữ liệu nguồn hoặc retrieval vượt ngưỡng freshness.",
+    SNAPSHOT_AGE_EXCEEDS_CONFIGURED_THRESHOLD: "Snapshot vượt ngưỡng freshness hiện hành.",
+    FRESHNESS_CLOCK_SKEW: "Timestamp tương lai vượt mức cho phép; freshness là UNKNOWN.",
+    FRESHNESS_TELEMETRY_MISSING: "Thiếu timestamp cần thiết để kết luận freshness.",
+    FRESHNESS_THRESHOLD_INVALID: "Cấu hình ngưỡng freshness không hợp lệ.",
+    V2_POINTER_CLOCK_SKEW: "Timestamp publication của V2 pointer có clock skew.",
+    V2_POINTER_AHEAD_OF_STATUS: "Status telemetry chưa xác nhận Delta version của V2 pointer.",
     STATUS_NOT_PUBLISHED: "Chưa có status heartbeat; pipeline health là UNKNOWN.",
     STATUS_REPORTING_EXPIRED: "Publisher status đã quá TTL; không suy ra pipeline vẫn khỏe.",
     TELEMETRY_EXPIRED: "Telemetry component đã quá TTL.",
@@ -110,31 +120,22 @@ function reasonLabel(reason: string): string {
   return labels[reason] ?? reason.replaceAll("_", " ").toLowerCase();
 }
 
-function unavailableReasonLabel(
-  reason: Extract<LiveWeatherEnvelope, { state: "UNAVAILABLE" }>["reason"],
-): string {
-  switch (reason) {
-    case "SNAPSHOT_NOT_PUBLISHED":
-      return "Chưa có current snapshot được xuất bản.";
-    case "INTEGRITY_FAILURE":
-      return "Snapshot thiếu hoặc không qua xác minh integrity.";
-    case "SOURCE_CONFIGURATION_INVALID":
-      return "Cấu hình source của dashboard không hợp lệ.";
-    case "R2_CREDENTIALS_NOT_CONFIGURED":
-      return "R2 source chưa được cấu hình credentials phía server.";
-    case "R2_CONFIGURATION_INVALID":
-      return "R2 endpoint hoặc bucket cấu hình không hợp lệ.";
-    case "R2_UNAUTHORIZED":
-      return "R2 từ chối quyền đọc snapshot.";
-    case "R2_TIMEOUT":
-      return "R2 không phản hồi trong thời gian cho phép.";
-    case "R2_UNAVAILABLE":
-      return "R2 hiện không khả dụng.";
-  }
+function unavailableReasonLabel(reason: string | null): string {
+  const labels: Record<string, string> = {
+    SNAPSHOT_NOT_PUBLISHED: "Chưa có V2 current pointer được xuất bản.",
+    INTEGRITY_FAILURE: "Artifact V2 thiếu hoặc không qua xác minh integrity.",
+    SOURCE_CONFIGURATION_INVALID: "Cấu hình source của dashboard không hợp lệ.",
+    R2_CREDENTIALS_NOT_CONFIGURED: "R2 reader chưa được cấu hình credentials phía server.",
+    R2_CONFIGURATION_INVALID: "R2 endpoint hoặc bucket cấu hình không hợp lệ.",
+    R2_UNAUTHORIZED: "R2 từ chối quyền đọc snapshot.",
+    R2_TIMEOUT: "R2 không phản hồi trong thời gian cho phép.",
+    R2_UNAVAILABLE: "R2 hiện không khả dụng.",
+  };
+  return reason ? (labels[reason] ?? reasonLabel(reason)) : "Chưa có lý do chi tiết từ nguồn.";
 }
 
 export function LiveWeatherPanel() {
-  const [envelope, setEnvelope] = useState<LiveWeatherEnvelope | null>(null);
+  const [liveData, setLiveData] = useState<LiveWeatherV2SummaryResponse | null>(null);
   const [diagnostics, setDiagnostics] = useState<LiveWeatherObservability | null>(null);
   const [diagnosticsUnavailable, setDiagnosticsUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -142,11 +143,20 @@ export function LiveWeatherPanel() {
   const [selectedLocation, setSelectedLocation] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [requestError, setRequestError] = useState(false);
+  const [timelinePage, setTimelinePage] = useState<LiveWeatherV2TimelineResponse | null>(null);
+  const [timelineRows, setTimelineRows] = useState<LiveWeatherForecast[]>([]);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineLoadingOlder, setTimelineLoadingOlder] = useState(false);
+  const [timelineError, setTimelineError] = useState(false);
+  const [timelineRetry, setTimelineRetry] = useState(0);
+  const timelineRequestSequence = useRef(0);
+  const selectedLocationRef = useRef("");
+  const snapshotIdRef = useRef("");
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     const results = await Promise.allSettled([
-      fetch("/api/live-weather", {
+      fetch("/api/live-weather/bounded", {
         cache: "no-store",
         headers: { Accept: "application/json" },
       }),
@@ -158,14 +168,14 @@ export function LiveWeatherPanel() {
     const [snapshotResult, diagnosticsResult] = results;
     if (snapshotResult.status === "fulfilled") {
       try {
-        setEnvelope(LiveWeatherEnvelopeSchema.parse(await snapshotResult.value.json()));
+        setLiveData(LiveWeatherV2SummaryResponseSchema.parse(await snapshotResult.value.json()));
         setRequestError(false);
       } catch {
-        setEnvelope(null);
+        setLiveData(null);
         setRequestError(true);
       }
     } else {
-      setEnvelope(null);
+      setLiveData(null);
       setRequestError(true);
     }
     if (diagnosticsResult.status === "fulfilled") {
@@ -194,24 +204,106 @@ export function LiveWeatherPanel() {
     };
   }, [refresh]);
 
-  const forecasts = envelope && envelope.state !== "UNAVAILABLE" ? envelope.snapshot.forecasts : [];
-  const locations = useMemo(
-    () => [...new Set(forecasts.map((forecast) => forecast.location_id))].sort(),
-    [forecasts],
-  );
+  const summary = liveData?.state !== "UNAVAILABLE" ? (liveData?.summary ?? null) : null;
+  const locations = summary?.location_ids ?? [];
   const locationId = locations.includes(selectedLocation) ? selectedLocation : (locations[0] ?? "");
-  const locationForecasts = useMemo(
+  selectedLocationRef.current = locationId;
+  snapshotIdRef.current = liveData?.snapshot?.snapshot_id ?? "";
+  const latestLocationForecasts = useMemo(
     () =>
-      forecasts
-        .filter((forecast) => forecast.location_id === locationId)
-        .slice()
-        .sort((a, b) => Date.parse(a.target_time_utc) - Date.parse(b.target_time_utc)),
-    [forecasts, locationId],
+      summary?.latest_cycle.forecasts.filter((forecast) => forecast.location_id === locationId) ??
+      [],
+    [summary, locationId],
   );
   const nextForecast =
-    locationForecasts.find((forecast) => Date.parse(forecast.target_time_utc) >= nowMs) ??
-    locationForecasts.at(-1) ??
+    latestLocationForecasts.find((forecast) => Date.parse(forecast.target_time_utc) >= nowMs) ??
+    latestLocationForecasts.at(-1) ??
     null;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry state intentionally re-runs this fetch effect.
+  useEffect(() => {
+    if (!locationId || !liveData?.snapshot?.snapshot_id) {
+      setTimelinePage(null);
+      setTimelineRows([]);
+      setTimelineError(false);
+      setTimelineLoading(false);
+      return;
+    }
+    const sequence = ++timelineRequestSequence.current;
+    const controller = new AbortController();
+    const snapshotId = liveData.snapshot.snapshot_id;
+    setTimelinePage(null);
+    setTimelineRows([]);
+    setTimelineError(false);
+    setTimelineLoading(true);
+    const params = new URLSearchParams({ location_id: locationId });
+    void fetch(`/api/live-weather/bounded/timeline?${params}`, {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("timeline request failed");
+        return LiveWeatherV2TimelineResponseSchema.parse(await response.json());
+      })
+      .then((page) => {
+        if (
+          sequence !== timelineRequestSequence.current ||
+          selectedLocationRef.current !== locationId ||
+          snapshotIdRef.current !== snapshotId
+        )
+          return;
+        setTimelinePage(page);
+        setTimelineRows(page.forecasts);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && sequence === timelineRequestSequence.current)
+          setTimelineError(true);
+      })
+      .finally(() => {
+        if (sequence === timelineRequestSequence.current) setTimelineLoading(false);
+      });
+    return () => controller.abort();
+  }, [locationId, liveData?.snapshot?.snapshot_id, timelineRetry]);
+
+  const loadOlderTimeline = useCallback(async () => {
+    if (!timelinePage?.next_cursor || timelineLoadingOlder) return;
+    const location = locationId;
+    const snapshotId = timelinePage.snapshot_id;
+    const sequence = timelineRequestSequence.current;
+    setTimelineLoadingOlder(true);
+    setTimelineError(false);
+    try {
+      const params = new URLSearchParams({
+        location_id: location,
+        cursor: timelinePage.next_cursor,
+      });
+      const response = await fetch(`/api/live-weather/bounded/timeline?${params}`, {
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error("older timeline request failed");
+      const page = LiveWeatherV2TimelineResponseSchema.parse(await response.json());
+      if (
+        sequence !== timelineRequestSequence.current ||
+        selectedLocationRef.current !== location ||
+        snapshotIdRef.current !== snapshotId
+      )
+        return;
+      setTimelineRows((existing) => {
+        const ids = new Set(existing.map((forecast) => forecast.forecast_id));
+        return [
+          ...page.forecasts.filter((forecast) => !ids.has(forecast.forecast_id)),
+          ...existing,
+        ];
+      });
+      setTimelinePage(page);
+    } catch {
+      setTimelineError(true);
+    } finally {
+      setTimelineLoadingOlder(false);
+    }
+  }, [locationId, timelineLoadingOlder, timelinePage]);
 
   return (
     <div className="content-stack live-weather-page">
@@ -234,45 +326,54 @@ export function LiveWeatherPanel() {
         </button>
       </div>
 
-      {loading && !envelope ? (
+      {loading && !liveData ? (
         <section className="live-status-banner unavailable" role="status">
           <strong>Đang kiểm tra snapshot live</strong>
           <span>
             Dashboard chỉ đọc snapshot đã xuất bản; không kết nối Azure trực tiếp từ trình duyệt.
           </span>
         </section>
-      ) : requestError && !envelope ? (
+      ) : requestError && !liveData ? (
         <section className="live-status-banner unavailable" role="status">
           <strong>UNAVAILABLE · Không lấy được phản hồi từ dashboard API</strong>
           <span>Không giữ trạng thái FRESH cũ và không tạo dữ liệu thay thế.</span>
         </section>
-      ) : envelope?.state === "UNAVAILABLE" ? (
+      ) : liveData?.state === "UNAVAILABLE" ? (
         <section className="live-status-banner unavailable" role="status">
-          <strong>UNAVAILABLE · Chưa có snapshot live khả dụng</strong>
+          <strong>UNAVAILABLE · Chưa có V2 snapshot khả dụng</strong>
           <span>
-            {unavailableReasonLabel(envelope.reason)} Source mode: {envelope.source_mode}. Không
+            {unavailableReasonLabel(liveData.reason)} Source mode: {liveData.source_mode}. Không
             hiển thị dữ liệu thay thế và không suy ra health của pipeline.
           </span>
         </section>
-      ) : envelope?.state === "EMPTY" ? (
+      ) : liveData?.state === "EMPTY" ? (
         <section className="live-status-banner empty" role="status">
           <strong>EMPTY · Delta version hiện tại không có forecast</strong>
           <span>Snapshot đã xác minh nhưng không chứa forecast record nào.</span>
         </section>
-      ) : envelope?.state === "STALE" ? (
+      ) : liveData?.state === "STALE" ? (
         <section className="live-status-banner stale" role="status">
-          <strong>STALE · Snapshot hoặc nguồn dữ liệu đã quá 90 phút</strong>
+          <strong>STALE · Source hoặc snapshot vượt ngưỡng freshness hiện hành</strong>
           <span>
             Dữ liệu cũ được giữ để kiểm tra provenance và được đánh dấu rõ, không xem là live hiện
-            tại.
+            tại. {liveData.reason ? reasonLabel(liveData.reason) : "Dữ liệu không được xem là mới."}
           </span>
         </section>
-      ) : envelope?.state === "FRESH" ? (
+      ) : liveData?.state === "FRESH" ? (
         <section className="live-status-banner fresh" role="status">
           <strong>FRESH · Snapshot và source timestamps còn trong giới hạn 90 phút</strong>
           <span>
             Freshness phản ánh tuổi snapshot cùng tuổi dữ liệu nguồn; không phải health check của
             container.
+          </span>
+        </section>
+      ) : liveData?.state === "UNKNOWN" ? (
+        <section className="live-status-banner unavailable" role="status">
+          <strong>UNKNOWN · Chưa đủ bằng chứng về độ mới</strong>
+          <span>
+            {liveData.reason
+              ? reasonLabel(liveData.reason)
+              : "Không thể kết luận freshness từ timestamp hiện có."}
           </span>
         </section>
       ) : null}
@@ -391,7 +492,7 @@ export function LiveWeatherPanel() {
         </div>
       </section>
 
-      {envelope && envelope.state !== "UNAVAILABLE" && (
+      {liveData && liveData.state !== "UNAVAILABLE" && summary && liveData.snapshot && (
         <>
           <div className="live-summary-grid">
             <section className="live-summary-card">
@@ -420,9 +521,10 @@ export function LiveWeatherPanel() {
             <section className="live-summary-card">
               <span className="live-summary-label">Snapshot Delta</span>
               <strong>
-                v{envelope.snapshot.delta_table_version} · {envelope.snapshot.record_count} forecast
+                v{liveData.snapshot.delta_table_version} ·{" "}
+                {liveData.snapshot.historical_forecast_count} forecast
               </strong>
-              <small>{envelope.snapshot.snapshot_id}</small>
+              <small>{liveData.snapshot.snapshot_id}</small>
             </section>
           </div>
 
@@ -434,75 +536,86 @@ export function LiveWeatherPanel() {
                   Snapshot integrity được kiểm tra server-side trước khi trả cho dashboard.
                 </p>
               </div>
-              <span className={`live-state-chip ${envelope.state.toLowerCase()}`}>
-                {statusLabel(envelope.state)}
+              <span className={`live-state-chip ${liveData.state.toLowerCase()}`}>
+                {statusLabel(liveData.state)}
               </span>
             </div>
             <div className="evidence-grid">
-              <Evidence label="Dashboard source mode" value={envelope.source_mode} />
+              <Evidence label="Dashboard source mode" value={liveData.source_mode} />
               <Evidence
                 label="Snapshot exported UTC"
-                value={formatUtcAndLocal(envelope.snapshot.snapshot_exported_at_utc)}
+                value={formatUtcAndLocal(liveData.snapshot.snapshot_exported_at_utc)}
+              />
+              <Evidence
+                label="V2 pointer published UTC"
+                value={formatUtcAndLocal(liveData.snapshot.pointer_published_at_utc)}
               />
               <Evidence
                 label="Delta commit UTC / local"
-                value={formatUtcAndLocal(envelope.snapshot.delta_commit_at_utc)}
+                value={formatUtcAndLocal(liveData.snapshot.delta_commit_at_utc)}
               />
               <Evidence
                 label="Latest source timestamp UTC"
-                value={formatUtcAndLocal(envelope.snapshot.latest_source_timestamp_utc)}
+                value={formatUtcAndLocal(summary.freshness.latest_source_timestamp_utc)}
               />
               <Evidence
                 label="Latest source retrieval UTC"
-                value={formatUtcAndLocal(envelope.snapshot.latest_source_retrieved_at_utc)}
+                value={formatUtcAndLocal(summary.freshness.latest_source_retrieved_at_utc)}
               />
               <Evidence
                 label="Dashboard read UTC / local"
-                value={formatUtcAndLocal(envelope.received_at_utc)}
+                value={formatUtcAndLocal(liveData.received_at_utc)}
               />
               <Evidence
                 label="Snapshot age"
-                value={formatAge(envelope.freshness.snapshot_age_seconds)}
+                value={formatAge(liveData.freshness?.snapshot_age_seconds ?? null)}
               />
               <Evidence
                 label="Source data age"
-                value={formatAge(envelope.freshness.source_age_seconds)}
+                value={formatAge(liveData.freshness?.source_age_seconds ?? null)}
               />
               <Evidence
                 label="Source retrieval age"
-                value={formatAge(envelope.freshness.source_retrieval_age_seconds)}
+                value={formatAge(liveData.freshness?.source_retrieval_age_seconds ?? null)}
+              />
+              <Evidence
+                label="Delta commit age"
+                value={formatAge(liveData.freshness?.delta_commit_age_seconds ?? null)}
               />
               <Evidence
                 label="Provider / model"
-                value={`${envelope.snapshot.source.provider} · ${envelope.snapshot.source.provider_model}`}
+                value={`${summary.source.provider} · ${summary.source.provider_model}`}
               />
-              <Evidence label="Run ID" value={envelope.snapshot.run_id} mono />
-              <Evidence label="Input topic" value={envelope.snapshot.source.topic} mono />
-              <Evidence
-                label="Provider endpoint"
-                value={envelope.snapshot.source.provider_endpoint}
-                mono
-              />
-              <Evidence
-                label="Execution origin"
-                value={envelope.snapshot.source.execution_origin}
-              />
-              <Evidence
-                label="Reference semantics"
-                value={envelope.snapshot.source.reference_semantics}
-              />
-              <Evidence
-                label="Model SHA-256"
-                value={envelope.snapshot.model_contract.model_sha256}
-                mono
-              />
+              <Evidence label="Run ID" value={summary.run_id} mono />
+              <Evidence label="Input topic" value={summary.source.topic} mono />
+              <Evidence label="Provider endpoint" value={summary.source.provider_endpoint} mono />
+              <Evidence label="Execution origin" value={summary.source.execution_origin} />
+              <Evidence label="Reference semantics" value={summary.source.reference_semantics} />
+              <Evidence label="Model SHA-256" value={summary.model_contract.model_sha256} mono />
               <Evidence
                 label="Feature list SHA-256"
-                value={envelope.snapshot.model_contract.feature_list_sha256}
+                value={summary.model_contract.feature_list_sha256}
                 mono
               />
-              <Evidence label="Snapshot SHA-256" value={envelope.integrity.snapshot_sha256} mono />
-              <Evidence label="Manifest SHA-256" value={envelope.integrity.manifest_sha256} mono />
+              <Evidence
+                label="Pointer SHA-256"
+                value={liveData.integrity.pointer_sha256 ?? "—"}
+                mono
+              />
+              <Evidence
+                label="Manifest SHA-256"
+                value={liveData.integrity.manifest_sha256 ?? "—"}
+                mono
+              />
+              <Evidence
+                label="Summary SHA-256"
+                value={liveData.integrity.summary_sha256 ?? "—"}
+                mono
+              />
+              <Evidence
+                label="Latest cycle completeness"
+                value={`${summary.latest_cycle.state} · ${summary.latest_cycle.observed_location_count}/${summary.latest_cycle.expected_location_count}`}
+              />
             </div>
           </section>
 
@@ -512,7 +625,8 @@ export function LiveWeatherPanel() {
                 <div>
                   <h2 className="panel-title">Forecast timeline theo địa điểm</h2>
                   <p className="panel-subtitle">
-                    Chỉ liệt kê forecast có trong snapshot. Location ID giữ nguyên định danh nguồn.
+                    Đã tải {timelineRows.length} trên {timelinePage?.historical_record_count ?? 0}{" "}
+                    forecast lịch sử đã xác minh; có thể tải tiếp các trang cũ.
                   </p>
                 </div>
                 <label className="live-location-select">
@@ -529,8 +643,30 @@ export function LiveWeatherPanel() {
                   </select>
                 </label>
               </div>
+              {timelineLoading && (
+                <p className="panel-subtitle" role="status">
+                  Đang tải trang timeline đã xác minh…
+                </p>
+              )}
+              {timelineError && (
+                <div className="live-status-banner unavailable" role="alert">
+                  <strong>Không tải được timeline</strong>
+                  <span>
+                    Snapshot có thể đã đổi hoặc R2 chưa phản hồi. Hãy tải lại trang mới nhất để đồng
+                    bộ phiên bản.
+                  </span>
+                  <button type="button" onClick={() => setTimelineRetry((value) => value + 1)}>
+                    Thử lại trang mới nhất
+                  </button>
+                </div>
+              )}
+              {!timelineLoading && !timelineError && timelineRows.length === 0 && (
+                <p className="panel-subtitle">
+                  Chưa có forecast lịch sử cho địa điểm này trong snapshot đã xác minh.
+                </p>
+              )}
               <ol className="live-timeline">
-                {locationForecasts.map((forecast) => (
+                {timelineRows.map((forecast) => (
                   <ForecastTimelineItem
                     key={forecast.forecast_id}
                     forecast={forecast}
@@ -538,6 +674,16 @@ export function LiveWeatherPanel() {
                   />
                 ))}
               </ol>
+              {timelinePage?.next_cursor && !timelineError && (
+                <button
+                  className="live-refresh-button"
+                  type="button"
+                  onClick={() => void loadOlderTimeline()}
+                  disabled={timelineLoadingOlder}
+                >
+                  {timelineLoadingOlder ? "Đang tải lịch sử cũ…" : "Tải forecast cũ hơn"}
+                </button>
+              )}
             </section>
           )}
         </>

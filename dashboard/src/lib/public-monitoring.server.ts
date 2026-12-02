@@ -1,8 +1,8 @@
 import "server-only";
 
-import { loadLiveWeatherObservability } from "@/lib/live-weather-observability.server";
 import type { LiveWeatherObservability } from "@/lib/live-weather-observability-schema";
 import { LIVE_WEATHER_RUN_ID } from "@/lib/live-weather-schema";
+import { loadLiveWeatherV2Observability } from "@/lib/live-weather-v2-observability.server";
 import {
   PUBLIC_MONITORING_REASON_CODES,
   type PublicMonitoringSummary,
@@ -160,7 +160,7 @@ export function projectPublicMonitoring(
 }
 
 export async function loadPublicMonitoringSummary(): Promise<PublicMonitoringSummary> {
-  return projectPublicMonitoring(await loadLiveWeatherObservability());
+  return projectPublicMonitoring(await loadLiveWeatherV2Observability());
 }
 
 export function unavailablePublicMonitoringSummary(now = new Date()): PublicMonitoringSummary {

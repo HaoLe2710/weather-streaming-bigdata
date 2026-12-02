@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for new T2H Delta versions for V2 snapshot publication
+
+[Timer]
+OnCalendar=*-*-* *:06,16,26,36,46,56:30
+AccuracySec=1s
+Persistent=true
+Unit=weather-live-snapshot-v2.service
+
+[Install]
+WantedBy=timers.target

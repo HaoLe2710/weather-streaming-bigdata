@@ -1,9 +1,189 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
 
 const PACKAGE_ID = "b4c8e5e2f7ed6ca8b07b";
 const PACKAGE_ROOT = path.resolve(process.cwd(), "../data/runtime/dashboard-export", PACKAGE_ID);
+const LIVE_RUN_ID = "20261128T184335Z-dashboard-live-t2h";
+const LIVE_TOPIC =
+  "weather.hourly.observations.t2h.prospective.20261128T184335Z-dashboard-live-t2h.v1";
+const LIVE_MODEL_ID = "WEATHER_XGBOOST_GLOBAL_T2H_V1_1";
+const LIVE_MODEL_SHA = "bd5ee153b2709ac661557bdd11f8322b80de1264c65a27d1d6c79fbcf63ee66a";
+const LIVE_FEATURE_ID = "WEATHER_FORECAST_FE_T2H_V1_1";
+const LIVE_FEATURE_SHA = "20a5d2fb56d9b7231f4c43b39ad7a833298d76b1bfd0f127b2b251c57e5d7fd2";
+const LIVE_PROVIDER_ENDPOINT = "https://api.open-meteo.com/v1/forecast";
+const V2_SNAPSHOT_ID = "delta-v64-0123456789abcdefabcd";
+const FIXTURE_HASH = "a".repeat(64);
+
+function fixtureForecast(locationId: string, targetTime: string, suffix: string) {
+  const targetMs = Date.parse(targetTime);
+  const featureTime = new Date(targetMs - 2 * 60 * 60 * 1000).toISOString();
+  const retrievedAt = new Date(Date.parse(featureTime) + 60_000).toISOString();
+  const inferenceAt = new Date(targetMs - 60 * 60 * 1000).toISOString();
+  const persistedAt = new Date(Date.parse(inferenceAt) + 30_000).toISOString();
+  const forecastId = createHash("sha256")
+    .update(`${locationId}\0${targetTime}\0${suffix}`)
+    .digest("hex");
+  return {
+    forecast_id: forecastId,
+    run_id: LIVE_RUN_ID,
+    location_id: locationId,
+    feature_time_utc: featureTime,
+    target_time_utc: targetTime,
+    inference_time_utc: inferenceAt,
+    forecast_persisted_at_utc: persistedAt,
+    source_timestamp_utc: featureTime,
+    source_retrieved_at_utc: retrievedAt,
+    prediction_temperature_c: 24.5,
+    forecast_horizon_hours: 2,
+    forecast_horizon_seconds: 7200,
+    forecast_lead_seconds: (targetMs - Date.parse(inferenceAt)) / 1000,
+    model_id: LIVE_MODEL_ID,
+    model_sha256: LIVE_MODEL_SHA,
+    feature_set_id: LIVE_FEATURE_ID,
+    feature_list_sha256: LIVE_FEATURE_SHA,
+    feature_count: 73,
+    provider: "Open-Meteo",
+    provider_endpoint: LIVE_PROVIDER_ENDPOINT,
+    provider_model: "ecmwf_ifs",
+    source: "OPEN_METEO_LIVE_HOURLY",
+    source_event_id: `${locationId}-${suffix}`,
+    persistence_receipt_kind: "NEW_DELTA_WRITE",
+    persistence_record_sha256: createHash("sha256").update(`receipt-${forecastId}`).digest("hex"),
+    minimum_useful_lead_seconds: null,
+    minimum_useful_lead_met: null,
+  };
+}
+
+function v2SummaryFixture(locationIds: string[], freshnessState: "FRESH" | "STALE" = "FRESH") {
+  const now = Date.now();
+  const sourceOffsetMs = freshnessState === "STALE" ? 6_000_000 : 600_000;
+  const featureTime = new Date(now - sourceOffsetMs).toISOString();
+  const retrievedAt = new Date(Date.parse(featureTime) + 60_000).toISOString();
+  const exportedAt = new Date(now - 5_000).toISOString();
+  const targetTime = new Date(Date.parse(featureTime) + 2 * 60 * 60_000).toISOString();
+  const forecasts = locationIds.map((locationId) =>
+    fixtureForecast(locationId, targetTime, "latest"),
+  );
+  return {
+    schema_version: "weather-live-forecast-v2-response/v2",
+    state: freshnessState,
+    source_mode: "LOCAL",
+    received_at_utc: new Date().toISOString(),
+    reason: null,
+    snapshot: {
+      snapshot_id: V2_SNAPSHOT_ID,
+      delta_table_version: 64,
+      delta_commit_at_utc: new Date(now - 30_000).toISOString(),
+      snapshot_exported_at_utc: exportedAt,
+      pointer_published_at_utc: exportedAt,
+      historical_forecast_count: 4032,
+    },
+    summary: {
+      schema_version: "weather-live-forecast-summary/v2",
+      run_id: LIVE_RUN_ID,
+      source_delta_table_version: 64,
+      delta_commit_at_utc: new Date(now - 30_000).toISOString(),
+      exported_at_utc: exportedAt,
+      total_historical_forecast_count: 4032,
+      location_ids: locationIds,
+      latest_cycle: {
+        feature_time_utc: featureTime,
+        target_time_utc: targetTime,
+        state: "COMPLETE",
+        expected_location_count: 63,
+        observed_location_count: 63,
+        forecasts,
+      },
+      source: {
+        topic: LIVE_TOPIC,
+        provider: "Open-Meteo",
+        provider_model: "ecmwf_ifs",
+        provider_endpoint: LIVE_PROVIDER_ENDPOINT,
+        reference_semantics: "modeled provider forecast; not station observations",
+        execution_origin: "LIVE_PROSPECTIVE",
+      },
+      model_contract: {
+        model_id: LIVE_MODEL_ID,
+        model_sha256: LIVE_MODEL_SHA,
+        feature_set_id: LIVE_FEATURE_ID,
+        feature_list_sha256: LIVE_FEATURE_SHA,
+        feature_count: 73,
+        forecast_horizon_hours: 2,
+      },
+      freshness: {
+        max_age_seconds: 5400,
+        latest_source_timestamp_utc: featureTime,
+        latest_source_retrieved_at_utc: retrievedAt,
+        source_age_seconds_at_export: (Date.parse(exportedAt) - Date.parse(featureTime)) / 1000,
+        source_retrieval_age_seconds_at_export:
+          (Date.parse(exportedAt) - Date.parse(retrievedAt)) / 1000,
+        state_at_export: freshnessState,
+      },
+    },
+    freshness: {
+      max_age_seconds: 5400,
+      source_age_seconds: (now - Date.parse(featureTime)) / 1000,
+      source_retrieval_age_seconds: (now - Date.parse(retrievedAt)) / 1000,
+      delta_commit_age_seconds: 30,
+      snapshot_age_seconds: 5,
+    },
+    integrity: {
+      state: "PASS",
+      pointer_sha256: FIXTURE_HASH,
+      manifest_sha256: FIXTURE_HASH,
+      summary_sha256: FIXTURE_HASH,
+    },
+  };
+}
+
+function v2TimelineFixture(locationId: string, cursor: string | null) {
+  const now = Date.now();
+  const targets = cursor
+    ? [now - 120 * 60 * 60_000, now - 96 * 60 * 60_000]
+    : [now - 48 * 60 * 60_000, now - 24 * 60 * 60_000];
+  const forecasts = targets.map((target, index) =>
+    fixtureForecast(locationId, new Date(target).toISOString(), `${cursor ?? "first"}-${index}`),
+  );
+  return {
+    schema_version: "weather-live-timeline-response/v2",
+    run_id: LIVE_RUN_ID,
+    snapshot_id: V2_SNAPSHOT_ID,
+    delta_table_version: 64,
+    location_id: locationId,
+    historical_record_count: 4,
+    delivered_record_count: 2,
+    record_limit: 64,
+    next_cursor: cursor ? null : "engineering-cursor-v2",
+    forecasts,
+    integrity: {
+      state: "PASS",
+      manifest_sha256: FIXTURE_HASH,
+      index_root_sha256: FIXTURE_HASH,
+      page_sha256: FIXTURE_HASH,
+    },
+  };
+}
+
+async function mockLiveWeatherV2(page: import("@playwright/test").Page, locationIds: string[]) {
+  await page.route("**/api/live-weather/bounded", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(v2SummaryFixture(locationIds)),
+    }),
+  );
+  await page.route("**/api/live-weather/bounded/timeline**", (route) => {
+    const url = new URL(route.request().url());
+    const locationId = url.searchParams.get("location_id") ?? "";
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(v2TimelineFixture(locationId, url.searchParams.get("cursor"))),
+    });
+  });
+}
 
 async function mockOfficialAnalyticsPackage(
   page: import("@playwright/test").Page,
@@ -23,6 +203,12 @@ async function mockOfficialAnalyticsPackage(
     ].map(async (name) => JSON.parse(await readFile(path.join(PACKAGE_ROOT, name), "utf8"))),
   );
   const bootstrap = { manifest, summary, hourly, locations, integrity, errorDistributions };
+  await mockLiveWeatherV2(
+    page,
+    (locations as { locations: Array<{ location_id: string }> }).locations.map(
+      (location) => location.location_id,
+    ),
+  );
 
   await page.route("**/api/analytics/bootstrap", (route) =>
     route.fulfill({
@@ -125,6 +311,10 @@ test("offers three map-first experiences backed by verified research data", asyn
   await expect(page.locator("#ws-live-selected-title")).toHaveText("Đà Nẵng");
   await expect(page.getByText(/Độ ẩm|Lượng mưa|Tốc độ gió/u)).toHaveCount(0);
   await expect(page.locator(".ws-live-evidence")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Tải các dự báo cũ hơn" })).toBeVisible();
+  await expect(page.getByText("Đã tải 2 / 4 bản ghi của địa điểm này")).toBeVisible();
+  await page.getByRole("button", { name: "Tải các dự báo cũ hơn" }).click();
+  await expect(page.getByText("Đã tải 4 / 4 bản ghi của địa điểm này")).toBeVisible();
   await page.evaluate(() => window.scrollTo(0, 0));
   await captureVisual(page, "desktop-realtime");
 
@@ -227,15 +417,25 @@ test("shows unavailable live source as unavailable without inventing forecasts",
   page,
 }) => {
   await mockOfficialAnalyticsPackage(page);
-  await page.route("**/api/live-weather", (route) =>
+  await page.route("**/api/live-weather/bounded", (route) =>
     route.fulfill({
       status: 503,
       contentType: "application/json",
       body: JSON.stringify({
+        schema_version: "weather-live-forecast-v2-response/v2",
         state: "UNAVAILABLE",
         source_mode: "R2",
         received_at_utc: "2026-11-29T00:00:00.000Z",
         reason: "SNAPSHOT_NOT_PUBLISHED",
+        snapshot: null,
+        summary: null,
+        freshness: null,
+        integrity: {
+          state: "UNKNOWN",
+          pointer_sha256: null,
+          manifest_sha256: null,
+          summary_sha256: null,
+        },
       }),
     }),
   );
@@ -253,16 +453,21 @@ test("shows unavailable live source as unavailable without inventing forecasts",
 
 test("shows stale source freshness without claiming the pipeline stopped", async ({ page }) => {
   await mockOfficialAnalyticsPackage(page);
-  await page.route("**/api/live-weather", async (route) => {
-    const response = await route.fetch();
-    const envelope = (await response.json()) as {
-      state: string;
-      freshness: { max_age_seconds: number; source_age_seconds: number | null };
+  await page.route("**/api/live-weather/bounded", async (route) => {
+    const locations = JSON.parse(
+      await readFile(path.join(PACKAGE_ROOT, "locations.json"), "utf8"),
+    ) as {
+      locations: Array<{ location_id: string }>;
     };
-    expect(response.ok()).toBe(true);
-    envelope.state = "STALE";
-    envelope.freshness.source_age_seconds = envelope.freshness.max_age_seconds + 3600;
-    await route.fulfill({ response, body: JSON.stringify(envelope) });
+    const envelope = v2SummaryFixture(
+      locations.locations.map((location) => location.location_id),
+      "STALE",
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(envelope),
+    });
   });
 
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -276,6 +481,7 @@ test("shows stale source freshness without claiming the pipeline stopped", async
 });
 
 test("keeps chart hover stable while province and timeline data change", async ({ page }) => {
+  test.setTimeout(90_000);
   const pageErrors: string[] = [];
   const consoleWarnings: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
@@ -470,15 +676,25 @@ test("ends failed historical and live loads in explicit states", async ({ page }
   await page.route(`**/api/analytics/${PACKAGE_ID}/partitions/*.json`, (route) =>
     route.fulfill({ status: 503, contentType: "application/json", body: "{}" }),
   );
-  await page.route("**/api/live-weather", (route) =>
+  await page.route("**/api/live-weather/bounded", (route) =>
     route.fulfill({
       status: 503,
       contentType: "application/json",
       body: JSON.stringify({
+        schema_version: "weather-live-forecast-v2-response/v2",
         state: "UNAVAILABLE",
         source_mode: "R2",
         received_at_utc: "2026-11-29T00:00:00.000Z",
         reason: "SNAPSHOT_NOT_PUBLISHED",
+        snapshot: null,
+        summary: null,
+        freshness: null,
+        integrity: {
+          state: "UNKNOWN",
+          pointer_sha256: null,
+          manifest_sha256: null,
+          summary_sha256: null,
+        },
       }),
     }),
   );
@@ -497,20 +713,31 @@ test("ends failed historical and live loads in explicit states", async ({ page }
 test("turns a stalled live forecast request into an explicit unavailable state", async ({
   page,
 }) => {
+  test.setTimeout(45_000);
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
   await mockOfficialAnalyticsPackage(page);
-  await page.route("**/api/live-weather", async (route) => {
+  await page.route("**/api/live-weather/bounded", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 16_000));
     try {
       await route.fulfill({
         status: 503,
         contentType: "application/json",
         body: JSON.stringify({
+          schema_version: "weather-live-forecast-v2-response/v2",
           state: "UNAVAILABLE",
           source_mode: "R2",
           received_at_utc: "2026-11-29T00:00:00.000Z",
           reason: "SNAPSHOT_NOT_PUBLISHED",
+          snapshot: null,
+          summary: null,
+          freshness: null,
+          integrity: {
+            state: "UNKNOWN",
+            pointer_sha256: null,
+            manifest_sha256: null,
+            summary_sha256: null,
+          },
         }),
       });
     } catch {
@@ -519,7 +746,11 @@ test("turns a stalled live forecast request into an explicit unavailable state",
   });
 
   await page.goto("/", { waitUntil: "domcontentloaded" });
+  const liveRequest = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === "/api/live-weather/bounded",
+  );
   await page.getByRole("tab", { name: "Realtime" }).click();
+  await liveRequest;
   await expect(page.getByText("Đang đọc snapshot dự báo đã xác minh…")).toBeVisible();
   await expect(page.getByText("Không đọc được snapshot live")).toBeVisible({ timeout: 18_000 });
   await expect(page.getByText("Đang đọc snapshot dự báo đã xác minh…")).toHaveCount(0);

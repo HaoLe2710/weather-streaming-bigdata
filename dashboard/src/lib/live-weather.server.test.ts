@@ -125,6 +125,7 @@ async function createPublishedFixture(snapshot = fixtureSnapshot()) {
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 describe("loadLiveWeatherSnapshot", () => {
@@ -263,6 +264,328 @@ describe("loadLiveWeatherSnapshot", () => {
       },
     });
     expect(stale.state).toBe("STALE");
+  });
+
+  test("coalesces overlapping verification and briefly reuses the same verified R2 pointer", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+    const { root } = await createPublishedFixture();
+    const pointerBytes = await readFile(path.join(root, "current.json"));
+    const pointer = JSON.parse(pointerBytes.toString("utf8"));
+    const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    const manifestKey = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/manifest.json`;
+    const snapshotKey = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/snapshot.json`;
+    const objects = new Map<string, Buffer>([
+      [pointerKey, pointerBytes],
+      [manifestKey, await readFile(path.join(snapshotRoot, "manifest.json"))],
+      [snapshotKey, await readFile(path.join(snapshotRoot, "snapshot.json"))],
+    ]);
+    const requested: string[] = [];
+    const remoteReader = async (key: string) => {
+      requested.push(key);
+      if (key === snapshotKey) await new Promise((resolve) => setTimeout(resolve, 20));
+      const body = objects.get(key);
+      if (!body) throw new Error("missing fixture object");
+      return body;
+    };
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 4 }, () => loadLiveWeatherSnapshot({ source: "r2", now, remoteReader })),
+    );
+    expect(concurrent.map((result) => result.state)).toEqual(["FRESH", "FRESH", "FRESH", "FRESH"]);
+    expect(requested.filter((key) => key === pointerKey)).toHaveLength(4);
+    expect(requested.filter((key) => key === manifestKey)).toHaveLength(1);
+    expect(requested.filter((key) => key === snapshotKey)).toHaveLength(1);
+
+    const stale = await loadLiveWeatherSnapshot({
+      source: "r2",
+      now: new Date("2026-11-28T17:30:01.000Z"),
+      remoteReader,
+    });
+    expect(stale.state).toBe("STALE");
+    expect(requested.filter((key) => key === pointerKey)).toHaveLength(5);
+    expect(requested.filter((key) => key === manifestKey)).toHaveLength(1);
+    expect(requested.filter((key) => key === snapshotKey)).toHaveLength(1);
+  });
+
+  test("expires the verified R2 snapshot cache and fully revalidates it", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+    const { root } = await createPublishedFixture();
+    const pointerBytes = await readFile(path.join(root, "current.json"));
+    const pointer = JSON.parse(pointerBytes.toString("utf8"));
+    const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    const manifestKey = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/manifest.json`;
+    const snapshotKey = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/snapshot.json`;
+    const objects = new Map<string, Buffer>([
+      [pointerKey, pointerBytes],
+      [manifestKey, await readFile(path.join(snapshotRoot, "manifest.json"))],
+      [snapshotKey, await readFile(path.join(snapshotRoot, "snapshot.json"))],
+    ]);
+    const requested: string[] = [];
+    const remoteReader = async (key: string) => {
+      requested.push(key);
+      const body = objects.get(key);
+      if (!body) throw new Error("missing fixture object");
+      return body;
+    };
+    vi.spyOn(performance, "now")
+      .mockReturnValueOnce(100)
+      .mockReturnValueOnce(101)
+      .mockReturnValueOnce(102)
+      .mockReturnValueOnce(20_000);
+
+    const first = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+    const cached = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+    const expired = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+
+    expect([first.state, cached.state, expired.state]).toEqual(["FRESH", "FRESH", "FRESH"]);
+    expect(requested.filter((key) => key === pointerKey)).toHaveLength(3);
+    expect(requested.filter((key) => key === manifestKey)).toHaveLength(2);
+    expect(requested.filter((key) => key === snapshotKey)).toHaveLength(2);
+  });
+
+  test("does not share in-flight R2 verification across different pointer identities", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+    const firstFixture = await createPublishedFixture();
+    const secondSnapshot = fixtureSnapshot();
+    secondSnapshot.delta_table_version = 4;
+    secondSnapshot.snapshot_id = `delta-v4-${"d".repeat(20)}`;
+    const secondFixture = await createPublishedFixture(secondSnapshot);
+    const fixtures = [firstFixture, secondFixture].map(async ({ root }) => {
+      const pointerBytes = await readFile(path.join(root, "current.json"));
+      const pointer = JSON.parse(pointerBytes.toString("utf8"));
+      const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+      return {
+        pointerBytes,
+        objects: new Map<string, Buffer>([
+          [
+            `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/manifest.json`,
+            await readFile(path.join(snapshotRoot, "manifest.json")),
+          ],
+          [
+            `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/snapshot.json`,
+            await readFile(path.join(snapshotRoot, "snapshot.json")),
+          ],
+        ]),
+      };
+    });
+    const [first, second] = await Promise.all(fixtures);
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    const requested: string[] = [];
+    let pointerReads = 0;
+    const remoteReader = async (key: string) => {
+      requested.push(key);
+      if (key === pointerKey) return pointerReads++ < 2 ? first.pointerBytes : second.pointerBytes;
+      if (key.endsWith("/snapshot.json")) await new Promise((resolve) => setTimeout(resolve, 20));
+      const body = first.objects.get(key) ?? second.objects.get(key);
+      if (!body) throw new Error("missing fixture object");
+      return body;
+    };
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => loadLiveWeatherSnapshot({ source: "r2", now, remoteReader })),
+    );
+
+    expect(pointerReads).toBe(4);
+    expect(requested.filter((key) => key.endsWith("/manifest.json"))).toHaveLength(2);
+    expect(requested.filter((key) => key.endsWith("/snapshot.json"))).toHaveLength(2);
+    expect(
+      results.map((result) =>
+        result.state === "FRESH" ? result.snapshot.delta_table_version : null,
+      ),
+    ).toEqual([3, 3, 4, 4]);
+  });
+
+  test("fails closed when the in-flight R2 verification limit is reached", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+
+    const fixtures = await Promise.all(
+      Array.from({ length: 9 }, (_, index) => {
+        const snapshot = fixtureSnapshot();
+        snapshot.delta_table_version = index + 10;
+        snapshot.snapshot_id = `delta-v${index + 10}-${String(index + 1).repeat(20)}`;
+        return createPublishedFixture(snapshot);
+      }),
+    );
+    const pointerStates = await Promise.all(
+      fixtures.map(async ({ root }) => {
+        const pointerBytes = await readFile(path.join(root, "current.json"));
+        const pointer = JSON.parse(pointerBytes.toString("utf8"));
+        const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+        const prefix = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}`;
+        return {
+          pointerBytes,
+          objects: new Map<string, Buffer>([
+            [`${prefix}/manifest.json`, await readFile(path.join(snapshotRoot, "manifest.json"))],
+            [`${prefix}/snapshot.json`, await readFile(path.join(snapshotRoot, "snapshot.json"))],
+          ]),
+        };
+      }),
+    );
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    let pointerReads = 0;
+    let snapshotReads = 0;
+    let activeSnapshotReads = 0;
+    let maxActiveSnapshotReads = 0;
+    const remoteReader = async (key: string) => {
+      if (key === pointerKey) return pointerStates[pointerReads++].pointerBytes;
+      const body = pointerStates
+        .map((state) => state.objects.get(key))
+        .find((candidate) => candidate !== undefined);
+      if (!body) throw new Error("missing fixture object");
+      if (key.endsWith("/snapshot.json")) {
+        snapshotReads += 1;
+        activeSnapshotReads += 1;
+        maxActiveSnapshotReads = Math.max(maxActiveSnapshotReads, activeSnapshotReads);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        activeSnapshotReads -= 1;
+      }
+      return body;
+    };
+
+    const results = await Promise.all(
+      pointerStates.map(() => loadLiveWeatherSnapshot({ source: "r2", now, remoteReader })),
+    );
+
+    expect(pointerReads).toBe(9);
+    expect(results.filter((result) => result.state === "FRESH")).toHaveLength(8);
+    expect(
+      results.filter(
+        (result) => result.state === "UNAVAILABLE" && result.reason === "R2_UNAVAILABLE",
+      ),
+    ).toHaveLength(1);
+    expect(snapshotReads).toBe(8);
+    expect(maxActiveSnapshotReads).toBeLessThanOrEqual(8);
+  });
+
+  test("invalidates a completed R2 cache entry when the current pointer changes", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+    const firstFixture = await createPublishedFixture();
+    const secondSnapshot = fixtureSnapshot();
+    secondSnapshot.delta_table_version = 4;
+    secondSnapshot.snapshot_id = `delta-v4-${"e".repeat(20)}`;
+    const secondFixture = await createPublishedFixture(secondSnapshot);
+    const loadFixture = async (root: string) => {
+      const pointerBytes = await readFile(path.join(root, "current.json"));
+      const pointer = JSON.parse(pointerBytes.toString("utf8"));
+      const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+      return {
+        pointerBytes,
+        objects: new Map<string, Buffer>([
+          [
+            `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/manifest.json`,
+            await readFile(path.join(snapshotRoot, "manifest.json")),
+          ],
+          [
+            `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/snapshot.json`,
+            await readFile(path.join(snapshotRoot, "snapshot.json")),
+          ],
+        ]),
+      };
+    };
+    const [first, second] = await Promise.all([
+      loadFixture(firstFixture.root),
+      loadFixture(secondFixture.root),
+    ]);
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    const requested: string[] = [];
+    let current = first;
+    const remoteReader = async (key: string) => {
+      requested.push(key);
+      if (key === pointerKey) return current.pointerBytes;
+      const body = current.objects.get(key);
+      if (!body) throw new Error("missing fixture object");
+      return body;
+    };
+
+    const initial = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+    current = second;
+    const updated = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+
+    expect(initial.state).toBe("FRESH");
+    expect(updated.state).toBe("FRESH");
+    if (updated.state === "FRESH") expect(updated.snapshot.delta_table_version).toBe(4);
+    expect(requested.filter((key) => key === pointerKey)).toHaveLength(2);
+    expect(requested.filter((key) => key.endsWith("/manifest.json"))).toHaveLength(2);
+    expect(requested.filter((key) => key.endsWith("/snapshot.json"))).toHaveLength(2);
+  });
+
+  test("clears failed in-flight R2 verification so later requests can retry", async () => {
+    vi.stubEnv(
+      "DASHBOARD_LIVE_WEATHER_R2_ENDPOINT",
+      "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+    );
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_BUCKET", "private-weather-live");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("DASHBOARD_LIVE_WEATHER_R2_SECRET_ACCESS_KEY", "test-secret");
+    const { root } = await createPublishedFixture();
+    const pointerBytes = await readFile(path.join(root, "current.json"));
+    const pointer = JSON.parse(pointerBytes.toString("utf8"));
+    const snapshotRoot = path.join(root, "snapshots", pointer.snapshot_id);
+    const pointerKey = `weather/live/${LIVE_WEATHER_RUN_ID}/current.json`;
+    const snapshotKey = `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/snapshot.json`;
+    const objects = new Map<string, Buffer>([
+      [pointerKey, pointerBytes],
+      [
+        `weather/live/${LIVE_WEATHER_RUN_ID}/snapshots/${pointer.snapshot_id}/manifest.json`,
+        await readFile(path.join(snapshotRoot, "manifest.json")),
+      ],
+      [snapshotKey, await readFile(path.join(snapshotRoot, "snapshot.json"))],
+    ]);
+    let failSnapshotReads = true;
+    let snapshotReadCount = 0;
+    const remoteReader = async (key: string) => {
+      if (key === snapshotKey) {
+        snapshotReadCount += 1;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (failSnapshotReads) throw new Error("temporary fixture read failure");
+      }
+      const body = objects.get(key);
+      if (!body) throw new Error("missing fixture object");
+      return body;
+    };
+    const failed = await Promise.all(
+      Array.from({ length: 4 }, () => loadLiveWeatherSnapshot({ source: "r2", now, remoteReader })),
+    );
+    expect(failed.map((result) => (result.state === "UNAVAILABLE" ? result.reason : null))).toEqual(
+      Array.from({ length: 4 }, () => "R2_UNAVAILABLE"),
+    );
+    expect(snapshotReadCount).toBe(1);
+
+    failSnapshotReads = false;
+    const retried = await loadLiveWeatherSnapshot({ source: "r2", now, remoteReader });
+    expect(retried.state).toBe("FRESH");
+    expect(snapshotReadCount).toBe(2);
   });
 
   test("maps missing R2 credentials and remote authorization without exposing details", async () => {

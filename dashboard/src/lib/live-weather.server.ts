@@ -1,6 +1,6 @@
 import "server-only";
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -36,6 +36,18 @@ type UnavailableReason =
   | "R2_TIMEOUT"
   | "R2_UNAVAILABLE";
 type RemoteReader = (key: string, maxBytes: number) => Promise<Buffer>;
+type VerifiedR2Snapshot = {
+  snapshot: LiveWeatherSnapshot;
+  snapshotBytesLength: number;
+  snapshotSha256: string;
+  manifestSha256: string;
+};
+type VerifiedR2SnapshotCacheEntry = {
+  key: string;
+  expiresAtMonotonicMs: number;
+  verified: VerifiedR2Snapshot;
+};
+type ResourceTimingContext = { operationId: string } | null;
 type LoadOptions = {
   root?: string;
   now?: Date;
@@ -50,6 +62,48 @@ class RemoteReadFailure extends Error {
     super(reason);
     this.reason = reason;
   }
+}
+
+const MAX_IN_FLIGHT_R2_SNAPSHOT_VERIFICATIONS = 8;
+const VERIFIED_R2_SNAPSHOT_CACHE_TTL_MS = 15_000;
+const MAX_CACHEABLE_R2_SNAPSHOT_BYTES = 5_000_000;
+const inFlightR2SnapshotVerifications = new Map<string, Promise<VerifiedR2Snapshot>>();
+let verifiedR2SnapshotCache: VerifiedR2SnapshotCacheEntry | undefined;
+const remoteReaderIds = new WeakMap<RemoteReader, number>();
+let nextRemoteReaderId = 1;
+
+function beginResourceTiming(): ResourceTimingContext {
+  return process.env.DASHBOARD_RESOURCE_DIAGNOSTICS === "1" ? { operationId: randomUUID() } : null;
+}
+
+function resourceTimingStart(context: ResourceTimingContext): number | null {
+  return context ? performance.now() : null;
+}
+
+function resourceTimingEnd(
+  context: ResourceTimingContext,
+  stage: string,
+  startedAt: number | null,
+): void {
+  if (!context || startedAt === null) return;
+  console.info(
+    JSON.stringify({
+      event: "weatherstream_resource_stage",
+      operation_id: context.operationId,
+      component: "live_weather_r2_snapshot",
+      stage,
+      elapsed_ms: Math.round((performance.now() - startedAt) * 100) / 100,
+    }),
+  );
+}
+
+function remoteReaderIdentity(reader: RemoteReader | undefined): string {
+  if (!reader) return "s3-client";
+  const existing = remoteReaderIds.get(reader);
+  if (existing !== undefined) return `injected-${existing}`;
+  const identity = nextRemoteReaderId++;
+  remoteReaderIds.set(reader, identity);
+  return `injected-${identity}`;
 }
 
 function digest(buffer: Buffer): string {
@@ -318,6 +372,51 @@ function remoteFailure(key: string, error: unknown): RemoteReadFailure {
   return new RemoteReadFailure("R2_UNAVAILABLE");
 }
 
+async function verifyR2SnapshotForPointer(
+  pointer: ReturnType<typeof LiveWeatherPointerSchema.parse>,
+  prefix: string,
+  safeRead: (key: string, maxBytes: number) => Promise<Buffer>,
+  timing: ResourceTimingContext,
+): Promise<VerifiedR2Snapshot> {
+  const manifestKey = `${prefix}/snapshots/${pointer.snapshot_id}/manifest.json`;
+  const snapshotKey = `${prefix}/snapshots/${pointer.snapshot_id}/snapshot.json`;
+  let stageStartedAt = resourceTimingStart(timing);
+  const manifestBytes = await safeRead(manifestKey, MAX_MANIFEST_BYTES).catch((error: unknown) => {
+    if (error instanceof RemoteReadFailure) throw error;
+    throw remoteFailure(manifestKey, error);
+  });
+  resourceTimingEnd(timing, "manifest_read", stageStartedAt);
+  stageStartedAt = resourceTimingStart(timing);
+  if (digest(manifestBytes) !== pointer.manifest_sha256) {
+    throw new Error("manifest digest mismatch");
+  }
+  const manifest = LiveWeatherManifestSchema.parse(JSON.parse(manifestBytes.toString("utf8")));
+  resourceTimingEnd(timing, "manifest_digest_parse_schema", stageStartedAt);
+  stageStartedAt = resourceTimingStart(timing);
+  const snapshotBytes = await safeRead(snapshotKey, MAX_SNAPSHOT_BYTES).catch((error: unknown) => {
+    if (error instanceof RemoteReadFailure) throw error;
+    throw remoteFailure(snapshotKey, error);
+  });
+  resourceTimingEnd(timing, "snapshot_read", stageStartedAt);
+  stageStartedAt = resourceTimingStart(timing);
+  const snapshotSha256 = digest(snapshotBytes);
+  if (
+    snapshotSha256 !== manifest.snapshot_sha256 ||
+    snapshotBytes.byteLength !== manifest.snapshot_bytes
+  ) {
+    throw new Error("snapshot digest or byte count mismatch");
+  }
+  const snapshot = LiveWeatherSnapshotSchema.parse(JSON.parse(snapshotBytes.toString("utf8")));
+  validateArtifactIdentity(pointer, manifest, snapshot);
+  resourceTimingEnd(timing, "snapshot_digest_parse_schema_identity", stageStartedAt);
+  return {
+    snapshot,
+    snapshotBytesLength: snapshotBytes.byteLength,
+    snapshotSha256,
+    manifestSha256: digest(manifestBytes),
+  };
+}
+
 async function loadR2Snapshot(options: LoadOptions, now: Date): Promise<LiveWeatherEnvelope> {
   let settings: ReturnType<typeof r2Configuration> | undefined;
   try {
@@ -351,41 +450,79 @@ async function loadR2Snapshot(options: LoadOptions, now: Date): Promise<LiveWeat
     const prefix = `weather/live/${LIVE_WEATHER_RUN_ID}`;
     const pointerKey = `${prefix}/current.json`;
     let pointerBytes: Buffer;
+    const timing = beginResourceTiming();
+    let stageStartedAt = resourceTimingStart(timing);
     try {
       pointerBytes = await safeRead(pointerKey, MAX_POINTER_BYTES);
     } catch (error) {
       if (error instanceof RemoteReadFailure) throw error;
       throw remoteFailure(pointerKey, error);
     }
+    resourceTimingEnd(timing, "pointer_read", stageStartedAt);
+    stageStartedAt = resourceTimingStart(timing);
     try {
       const pointer = LiveWeatherPointerSchema.parse(JSON.parse(pointerBytes.toString("utf8")));
-      const manifestKey = `${prefix}/snapshots/${pointer.snapshot_id}/manifest.json`;
-      const snapshotKey = `${prefix}/snapshots/${pointer.snapshot_id}/snapshot.json`;
-      const manifestBytes = await safeRead(manifestKey, MAX_MANIFEST_BYTES).catch(
-        (error: unknown) => {
-          if (error instanceof RemoteReadFailure) throw error;
-          throw remoteFailure(manifestKey, error);
-        },
-      );
-      if (digest(manifestBytes) !== pointer.manifest_sha256)
-        throw new Error("manifest digest mismatch");
-      const manifest = LiveWeatherManifestSchema.parse(JSON.parse(manifestBytes.toString("utf8")));
-      const snapshotBytes = await safeRead(snapshotKey, MAX_SNAPSHOT_BYTES).catch(
-        (error: unknown) => {
-          if (error instanceof RemoteReadFailure) throw error;
-          throw remoteFailure(snapshotKey, error);
-        },
-      );
-      const snapshotSha = digest(snapshotBytes);
-      if (
-        snapshotSha !== manifest.snapshot_sha256 ||
-        snapshotBytes.byteLength !== manifest.snapshot_bytes
-      ) {
-        throw new Error("snapshot digest or byte count mismatch");
+      resourceTimingEnd(timing, "pointer_parse_schema", stageStartedAt);
+      const verificationKey = JSON.stringify([
+        settings.endpoint,
+        settings.bucket,
+        remoteReaderIdentity(options.remoteReader),
+        pointer.run_id,
+        pointer.snapshot_id,
+        pointer.delta_table_version,
+        pointer.snapshot_exported_at_utc,
+        pointer.manifest_sha256,
+      ]);
+      const cacheNow = performance.now();
+      const cached = verifiedR2SnapshotCache;
+      if (cached && (cached.key !== verificationKey || cached.expiresAtMonotonicMs <= cacheNow)) {
+        verifiedR2SnapshotCache = undefined;
       }
-      const snapshot = LiveWeatherSnapshotSchema.parse(JSON.parse(snapshotBytes.toString("utf8")));
-      validateArtifactIdentity(pointer, manifest, snapshot);
-      return availableEnvelope(now, "R2", snapshot, snapshotSha, digest(manifestBytes));
+      let verified =
+        verifiedR2SnapshotCache?.key === verificationKey &&
+        verifiedR2SnapshotCache.expiresAtMonotonicMs > cacheNow
+          ? verifiedR2SnapshotCache.verified
+          : undefined;
+      if (verified) {
+        const cacheHitStartedAt = resourceTimingStart(timing);
+        resourceTimingEnd(timing, "verified_snapshot_cache_hit", cacheHitStartedAt);
+      } else {
+        let verifiedPromise = inFlightR2SnapshotVerifications.get(verificationKey);
+        if (!verifiedPromise) {
+          if (inFlightR2SnapshotVerifications.size >= MAX_IN_FLIGHT_R2_SNAPSHOT_VERIFICATIONS) {
+            return unavailable(now, "R2", "R2_UNAVAILABLE");
+          }
+          const candidate = verifyR2SnapshotForPointer(pointer, prefix, safeRead, timing);
+          inFlightR2SnapshotVerifications.set(verificationKey, candidate);
+          const clearIfCurrent = () => {
+            if (inFlightR2SnapshotVerifications.get(verificationKey) === candidate) {
+              inFlightR2SnapshotVerifications.delete(verificationKey);
+            }
+          };
+          void candidate.then(clearIfCurrent, clearIfCurrent);
+          verifiedPromise = candidate;
+        }
+        const verificationWaitStartedAt = resourceTimingStart(timing);
+        verified = await verifiedPromise;
+        resourceTimingEnd(timing, "verified_snapshot_wait", verificationWaitStartedAt);
+        if (verified.snapshotBytesLength <= MAX_CACHEABLE_R2_SNAPSHOT_BYTES) {
+          verifiedR2SnapshotCache = {
+            key: verificationKey,
+            verified,
+            expiresAtMonotonicMs: performance.now() + VERIFIED_R2_SNAPSHOT_CACHE_TTL_MS,
+          };
+        }
+      }
+      const freshnessStartedAt = resourceTimingStart(timing);
+      const envelope = availableEnvelope(
+        now,
+        "R2",
+        verified.snapshot,
+        verified.snapshotSha256,
+        verified.manifestSha256,
+      );
+      resourceTimingEnd(timing, "envelope_freshness", freshnessStartedAt);
+      return envelope;
     } catch (error) {
       if (error instanceof RemoteReadFailure) throw error;
       return unavailable(now, "R2", "INTEGRITY_FAILURE");

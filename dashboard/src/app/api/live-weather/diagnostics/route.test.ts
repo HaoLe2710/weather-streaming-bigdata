@@ -1,17 +1,17 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-vi.mock("@/lib/live-weather-observability.server", () => ({
-  loadLiveWeatherObservability: vi.fn(),
+vi.mock("@/lib/live-weather-v2-observability.server", () => ({
+  loadLiveWeatherV2Observability: vi.fn(),
 }));
 
 import { GET } from "@/app/api/live-weather/diagnostics/route";
-import { loadLiveWeatherObservability } from "@/lib/live-weather-observability.server";
+import { loadLiveWeatherV2Observability } from "@/lib/live-weather-v2-observability.server";
 
 afterEach(() => vi.clearAllMocks());
 
 describe("GET /api/live-weather/diagnostics", () => {
   test("serves diagnostics without caching forecast or pipeline state", async () => {
-    vi.mocked(loadLiveWeatherObservability).mockResolvedValue({
+    vi.mocked(loadLiveWeatherV2Observability).mockResolvedValue({
       schema_version: "weather-live-observability/v1",
       run_id: "20261128T184335Z-dashboard-live-t2h",
       received_at_utc: "2026-11-29T06:30:00.000Z",

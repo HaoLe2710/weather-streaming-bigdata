@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { loadLiveWeatherObservability } from "@/lib/live-weather-observability.server";
+import { loadLiveWeatherV2Observability } from "@/lib/live-weather-v2-observability.server";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const result = await loadLiveWeatherObservability();
+  const result = await loadLiveWeatherV2Observability();
   return NextResponse.json(result, {
     status: 200,
     headers: {

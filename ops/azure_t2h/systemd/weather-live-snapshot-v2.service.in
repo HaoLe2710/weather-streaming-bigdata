@@ -1,0 +1,41 @@
+[Unit]
+Description=Bounded T2H V2 snapshot export and R2 publication
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=azureuser
+Group=azureuser
+SupplementaryGroups=docker
+EnvironmentFile=/etc/weather-streaming-t2h-compose.env
+EnvironmentFile=-/etc/weather-live-snapshot-delivery.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/opt/weather-streaming/weatherstream-v2-prep/20261128T184335Z-dashboard-live-t2h
+Environment=WEATHER_V2_LOCK_PATH=/run/lock/weather-live-snapshot-delivery.lock
+Environment=WEATHER_V2_PREP_ROOT=/opt/weather-streaming/weatherstream-v2-prep/20261128T184335Z-dashboard-live-t2h
+Environment=WEATHER_V2_RESULTS_ROOT=/opt/weather-streaming/weather-streaming-bigdata/results
+Environment=WEATHER_V2_OUTPUT_ROOT=/opt/weather-streaming/weather-streaming-bigdata/results/dashboard-live-weather-v2-prep
+Environment=WEATHER_V2_DATA_VOLUME=weather-streaming-bigdata_weather-data
+Environment=WEATHER_V2_SPARK_IMAGE_ID=sha256:1dff2fb5a4a46bab75b29af8a3adf06191a4a2dca4b224678b413432208890be
+Environment=WEATHER_V2_SPARK_HOME=/opt/spark
+Environment=WEATHER_V2_INFERENCE_CONTAINER=weather-streaming-bigdata-streaming-inference-t2h-live-1
+Environment=WEATHER_V2_TIMEOUT_SECONDS=900
+RuntimeDirectory=weather-live-snapshot-v2
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/weather-streaming/weatherstream-v2-prep/20261128T184335Z-dashboard-live-t2h
+ExecStart=/opt/weather-streaming/venvs/weather-live-snapshot-delivery/bin/python -m ops.azure_t2h.live_weather_v2_delivery
+ExecStopPost=-/usr/bin/docker rm -f weather-live-snapshot-v2-export weather-live-snapshot-v2-headcheck
+TimeoutStartSec=20min
+TimeoutStopSec=75s
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/run/lock /opt/weather-streaming/weather-streaming-bigdata/results/dashboard-live-weather-v2-prep
+RestrictSUIDSGID=true
+LockPersonality=true
+CPUQuota=20%
+MemoryMax=512M

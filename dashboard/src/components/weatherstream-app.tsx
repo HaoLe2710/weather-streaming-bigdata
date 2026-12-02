@@ -38,11 +38,13 @@ import {
   type LiveWeatherObservability,
   LiveWeatherObservabilitySchema,
 } from "@/lib/live-weather-observability-schema";
+import type { LiveWeatherForecast } from "@/lib/live-weather-schema";
 import {
-  type LiveWeatherEnvelope,
-  LiveWeatherEnvelopeSchema,
-  type LiveWeatherForecast,
-} from "@/lib/live-weather-schema";
+  type LiveWeatherV2SummaryResponse,
+  LiveWeatherV2SummaryResponseSchema,
+  type LiveWeatherV2TimelineResponse,
+  LiveWeatherV2TimelineResponseSchema,
+} from "@/lib/live-weather-v2-schema";
 import {
   joinLocationsToProvinceFeatures,
   MAP_GEOJSON_SHA256,
@@ -756,7 +758,7 @@ function LiveExperience({
   refreshing,
   now,
 }: {
-  envelope: LiveWeatherEnvelope | null;
+  envelope: LiveWeatherV2SummaryResponse | null;
   diagnostics: LiveWeatherObservability | null;
   loadState: LoadState;
   mapState: LoadState;
@@ -767,7 +769,32 @@ function LiveExperience({
   refreshing: boolean;
   now: number;
 }) {
-  const snapshot = envelope && envelope.state !== "UNAVAILABLE" ? envelope.snapshot : null;
+  const summary = envelope?.state !== "UNAVAILABLE" ? (envelope?.summary ?? null) : null;
+  const snapshot =
+    summary && envelope?.snapshot
+      ? {
+          snapshot_id: envelope.snapshot.snapshot_id,
+          run_id: summary.run_id,
+          snapshot_exported_at_utc: envelope.snapshot.snapshot_exported_at_utc,
+          delta_table_version: envelope.snapshot.delta_table_version,
+          delta_commit_at_utc: envelope.snapshot.delta_commit_at_utc,
+          record_count: envelope.snapshot.historical_forecast_count,
+          latest_source_timestamp_utc: summary.freshness.latest_source_timestamp_utc,
+          latest_source_retrieved_at_utc: summary.freshness.latest_source_retrieved_at_utc,
+          forecasts: summary.latest_cycle.forecasts,
+        }
+      : null;
+  const [timelinePage, setTimelinePage] = useState<LiveWeatherV2TimelineResponse | null>(null);
+  const [timelineRows, setTimelineRows] = useState<LiveWeatherForecast[]>([]);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineLoadingOlder, setTimelineLoadingOlder] = useState(false);
+  const [timelineError, setTimelineError] = useState(false);
+  const [timelineRetry, setTimelineRetry] = useState(0);
+  const timelineSequenceRef = useRef(0);
+  const timelineLocationRef = useRef(selectedLocationId);
+  const timelineSnapshotRef = useRef(snapshot?.snapshot_id ?? "");
+  timelineLocationRef.current = selectedLocationId;
+  timelineSnapshotRef.current = snapshot?.snapshot_id ?? "";
   const knownLocationIds = useMemo(
     () => new Set(mapLocations.map((entry) => entry.location.location_id)),
     [mapLocations],
@@ -792,12 +819,12 @@ function LiveExperience({
   const selectedForecast = latest.get(selectedLocationId) ?? null;
   const selectedHistory = useMemo(
     () =>
-      (snapshot?.forecasts ?? [])
+      timelineRows
         .filter((forecast) => forecast.location_id === selectedLocationId)
         .sort(
           (left, right) => Date.parse(left.target_time_utc) - Date.parse(right.target_time_utc),
         ),
-    [selectedLocationId, snapshot?.forecasts],
+    [selectedLocationId, timelineRows],
   );
   const remaining = selectedForecast
     ? Math.floor((Date.parse(selectedForecast.target_time_utc) - now) / 60_000)
@@ -813,8 +840,92 @@ function LiveExperience({
 
   const mainState = envelope?.state ?? (loadState === "unavailable" ? "UNAVAILABLE" : "UNKNOWN");
   const locationsWithForecast = latest.size;
-  const targetCount = new Set([...latest.values()].map((forecast) => forecast.target_time_utc))
-    .size;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry state intentionally re-runs this fetch effect.
+  useEffect(() => {
+    if (!snapshot?.snapshot_id || !selectedLocationId || loadState !== "ready") {
+      setTimelinePage(null);
+      setTimelineRows([]);
+      setTimelineLoading(false);
+      setTimelineError(false);
+      return;
+    }
+    const sequence = ++timelineSequenceRef.current;
+    const controller = new AbortController();
+    const snapshotId = snapshot.snapshot_id;
+    setTimelinePage(null);
+    setTimelineRows([]);
+    setTimelineLoading(true);
+    setTimelineError(false);
+    const params = new URLSearchParams({ location_id: selectedLocationId });
+    void fetch(`/api/live-weather/bounded/timeline?${params}`, {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("LIVE_TIMELINE_UNAVAILABLE");
+        return LiveWeatherV2TimelineResponseSchema.parse(await response.json());
+      })
+      .then((page) => {
+        if (
+          sequence !== timelineSequenceRef.current ||
+          timelineLocationRef.current !== selectedLocationId ||
+          timelineSnapshotRef.current !== snapshotId
+        )
+          return;
+        setTimelinePage(page);
+        setTimelineRows(page.forecasts);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && sequence === timelineSequenceRef.current)
+          setTimelineError(true);
+      })
+      .finally(() => {
+        if (sequence === timelineSequenceRef.current) setTimelineLoading(false);
+      });
+    return () => controller.abort();
+  }, [loadState, selectedLocationId, snapshot?.snapshot_id, timelineRetry]);
+
+  const loadOlderTimeline = useCallback(async () => {
+    if (!timelinePage?.next_cursor || timelineLoadingOlder) return;
+    const sequence = timelineSequenceRef.current;
+    const locationId = selectedLocationId;
+    const snapshotId = timelinePage.snapshot_id;
+    setTimelineLoadingOlder(true);
+    setTimelineError(false);
+    try {
+      const params = new URLSearchParams({
+        location_id: locationId,
+        cursor: timelinePage.next_cursor,
+      });
+      const response = await fetch(`/api/live-weather/bounded/timeline?${params}`, {
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error("LIVE_TIMELINE_OLDER_UNAVAILABLE");
+      const page = LiveWeatherV2TimelineResponseSchema.parse(await response.json());
+      if (
+        sequence !== timelineSequenceRef.current ||
+        timelineLocationRef.current !== locationId ||
+        timelineSnapshotRef.current !== snapshotId
+      )
+        return;
+      setTimelineRows((current) => {
+        const ids = new Set(current.map((forecast) => forecast.forecast_id));
+        return [...page.forecasts.filter((forecast) => !ids.has(forecast.forecast_id)), ...current];
+      });
+      setTimelinePage(page);
+    } catch {
+      if (
+        sequence === timelineSequenceRef.current &&
+        timelineLocationRef.current === locationId &&
+        timelineSnapshotRef.current === snapshotId
+      )
+        setTimelineError(true);
+    } finally {
+      if (sequence === timelineSequenceRef.current) setTimelineLoadingOlder(false);
+    }
+  }, [selectedLocationId, timelineLoadingOlder, timelinePage]);
 
   return (
     <section
@@ -869,7 +980,10 @@ function LiveExperience({
             <strong>Chưa có snapshot live khả dụng</strong>
             <span>
               Không thay dữ liệu thiếu bằng dự báo giả. Lý do:{" "}
-              {envelope.reason.replaceAll("_", " ").toLocaleLowerCase("vi-VN")}.
+              {(envelope.reason ?? "không xác định")
+                .replaceAll("_", " ")
+                .toLocaleLowerCase("vi-VN")}
+              .
             </span>
           </div>
         </div>
@@ -891,6 +1005,18 @@ function LiveExperience({
             <span>
               Snapshot được giữ nguyên để kiểm tra provenance; trạng thái này không tự kết luận
               pipeline bị dừng.
+            </span>
+          </div>
+        </div>
+      )}
+      {envelope?.state === "UNKNOWN" && (
+        <div className="ws-alert-banner is-unknown" role="status">
+          <CircleHelp size={18} />
+          <div>
+            <strong>Chưa đủ bằng chứng về freshness</strong>
+            <span>
+              Snapshot đã được kiểm tra integrity nhưng telemetry thời gian không đủ để kết luận dữ
+              liệu còn mới.
             </span>
           </div>
         </div>
@@ -1005,7 +1131,7 @@ function LiveExperience({
             Tuổi{" "}
             {formatAge(
               envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.freshness.source_age_seconds
+                ? (envelope.freshness?.source_age_seconds ?? null)
                 : null,
             )}
           </small>
@@ -1041,7 +1167,28 @@ function LiveExperience({
           lên bản đồ.
         </p>
       )}
-      {targetCount > 1 && selectedHistory.length > 1 ? (
+      {timelineLoading && (
+        <div className="ws-inline-state" role="status">
+          <LoaderCircle className="ws-spin" size={18} /> Đang tải lịch sử cho địa điểm đã chọn…
+        </div>
+      )}
+      {timelineError && (
+        <div className="ws-alert-banner is-caution" role="status">
+          <CircleAlert size={18} />
+          <div>
+            <strong>Chưa tải được trang timeline</strong>
+            <span>Dữ liệu hiện có vẫn được giữ nguyên; có thể thử tải lại.</span>
+            <button
+              type="button"
+              className="ws-outline-button"
+              onClick={() => setTimelineRetry((value) => value + 1)}
+            >
+              Thử lại timeline
+            </button>
+          </div>
+        </div>
+      )}
+      {selectedHistory.length > 1 ? (
         <DeferredWeatherChart
           request={{
             kind: "live-timeline",
@@ -1052,7 +1199,31 @@ function LiveExperience({
       ) : (
         <div className="ws-chart-empty">
           <Clock3 size={17} />
-          <span>Chỉ có một target timestamp được xác minh; chưa đủ điểm để vẽ xu hướng.</span>
+          <span>
+            {timelineLoading
+              ? "Đang đọc các target đã xác minh cho địa điểm này."
+              : selectedHistory.length === 1
+                ? "Chỉ có một target timestamp đã xác minh; chưa đủ điểm để vẽ xu hướng."
+                : "Chưa có target timestamp đã xác minh cho địa điểm này."}
+          </span>
+        </div>
+      )}
+      {timelinePage && (
+        <div className="ws-timeline-more">
+          {timelinePage.next_cursor && (
+            <button
+              type="button"
+              className="ws-outline-button"
+              onClick={() => void loadOlderTimeline()}
+              disabled={timelineLoadingOlder}
+            >
+              {timelineLoadingOlder ? "Đang tải…" : "Tải các dự báo cũ hơn"}
+            </button>
+          )}
+          <small>
+            Đã tải {timelineRows.length} / {timelinePage.historical_record_count} bản ghi của địa
+            điểm này
+          </small>
         </div>
       )}
 
@@ -1062,7 +1233,7 @@ function LiveExperience({
           <strong>
             {formatAge(
               envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.freshness.source_age_seconds
+                ? (envelope.freshness?.source_age_seconds ?? null)
                 : null,
             )}
           </strong>
@@ -1072,7 +1243,7 @@ function LiveExperience({
           <strong>
             {formatAge(
               envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.freshness.source_retrieval_age_seconds
+                ? (envelope.freshness?.source_retrieval_age_seconds ?? null)
                 : null,
             )}
           </strong>
@@ -1082,7 +1253,7 @@ function LiveExperience({
           <strong>
             {formatAge(
               envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.freshness.snapshot_age_seconds
+                ? (envelope.freshness?.snapshot_age_seconds ?? null)
                 : null,
             )}
           </strong>
@@ -1351,7 +1522,7 @@ function TechnicalDetails({
   open: boolean;
   onClose: () => void;
   bootstrap: AnalyticsBootstrap | null;
-  envelope: LiveWeatherEnvelope | null;
+  envelope: LiveWeatherV2SummaryResponse | null;
   diagnostics: LiveWeatherObservability | null;
   monitoring: PublicMonitoringSummary | null;
   mapState: LoadState;
@@ -1364,7 +1535,7 @@ function TechnicalDetails({
     else if (!open && dialog.open) dialog.close();
   }, [open]);
 
-  const snapshot = envelope && envelope.state !== "UNAVAILABLE" ? envelope.snapshot : null;
+  const snapshot = envelope?.snapshot ?? null;
   const contract = bootstrap?.summary.model_contract;
   return (
     <dialog
@@ -1418,10 +1589,15 @@ function TechnicalDetails({
           <h3>Snapshot realtime</h3>
           <dl>
             <dt>Run ID</dt>
-            <dd>{snapshot?.run_id ?? "—"}</dd>
+            <dd>{envelope?.summary?.run_id ?? "—"}</dd>
             <dt>Snapshot / Delta</dt>
             <dd>
               {snapshot?.snapshot_id ?? "—"} · v{snapshot?.delta_table_version ?? "—"}
+            </dd>
+            <dt>Latest cycle</dt>
+            <dd>
+              {envelope?.summary?.latest_cycle.state ?? "UNKNOWN"} ·{" "}
+              {envelope?.summary?.latest_cycle.observed_location_count ?? "—"}/63 locations
             </dd>
             <dt>Commit / export</dt>
             <dd>
@@ -1430,16 +1606,15 @@ function TechnicalDetails({
                 : "Chưa có snapshot"}
             </dd>
             <dt>Snapshot SHA-256</dt>
-            <dd>
-              {envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.integrity.snapshot_sha256
-                : "—"}
-            </dd>
+            <dd>{envelope?.integrity.summary_sha256 ?? "—"}</dd>
             <dt>Manifest SHA-256</dt>
+            <dd>{envelope?.integrity.manifest_sha256 ?? "—"}</dd>
+            <dt>Pointer SHA-256</dt>
+            <dd>{envelope?.integrity.pointer_sha256 ?? "—"}</dd>
+            <dt>Tổng history / records summary</dt>
             <dd>
-              {envelope && envelope.state !== "UNAVAILABLE"
-                ? envelope.integrity.manifest_sha256
-                : "—"}
+              {snapshot?.historical_forecast_count ?? "—"} /{" "}
+              {envelope?.summary?.latest_cycle.forecasts.length ?? "—"}
             </dd>
             <dt>Map source archive SHA-256</dt>
             <dd>{MAP_SOURCE_ARCHIVE_SHA256}</dd>
@@ -1566,7 +1741,7 @@ export function WeatherStreamApp() {
   const [bootstrap, setBootstrap] = useState<AnalyticsBootstrap | null>(null);
   const [bootstrapState, setBootstrapState] = useState<LoadState>("loading");
   const [technicalOpen, setTechnicalOpen] = useState(false);
-  const [liveEnvelope, setLiveEnvelope] = useState<LiveWeatherEnvelope | null>(null);
+  const [liveEnvelope, setLiveEnvelope] = useState<LiveWeatherV2SummaryResponse | null>(null);
   const [liveDiagnostics, setLiveDiagnostics] = useState<LiveWeatherObservability | null>(null);
   const [liveState, setLiveState] = useState<LoadState>("loading");
   const [liveRefreshing, setLiveRefreshing] = useState(false);
@@ -1575,7 +1750,7 @@ export function WeatherStreamApp() {
   const [monitoringRefreshing, setMonitoringRefreshing] = useState(false);
   const [monitoringReadAt, setMonitoringReadAt] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
-  const liveEnvelopeRef = useRef<LiveWeatherEnvelope | null>(null);
+  const liveEnvelopeRef = useRef<LiveWeatherV2SummaryResponse | null>(null);
   const liveRequestGenerationRef = useRef(0);
   const liveRequestControllerRef = useRef<AbortController | null>(null);
 
@@ -1653,14 +1828,14 @@ export function WeatherStreamApp() {
     setLiveState((current) => (liveEnvelopeRef.current ? current : "loading"));
     try {
       const [forecastResponse, diagnosticsResponse] = await Promise.all([
-        fetch("/api/live-weather", { cache: "no-store", signal: requestController.signal }),
+        fetch("/api/live-weather/bounded", { cache: "no-store", signal: requestController.signal }),
         fetch("/api/live-weather/diagnostics", {
           cache: "no-store",
           signal: requestController.signal,
         }),
       ]);
       const forecastBody: unknown = await forecastResponse.json();
-      const parsedEnvelope = LiveWeatherEnvelopeSchema.parse(forecastBody);
+      const parsedEnvelope = LiveWeatherV2SummaryResponseSchema.parse(forecastBody);
       if (!forecastResponse.ok && parsedEnvelope.state !== "UNAVAILABLE") {
         throw new Error("LIVE_WEATHER_API_UNAVAILABLE");
       }

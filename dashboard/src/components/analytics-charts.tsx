@@ -2,20 +2,23 @@
 
 import type { EChartsOption } from "echarts";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatNumber, formatUtc } from "@/lib/analytics";
 import type { AnalyticsBootstrap, AnalyticsRow, LocationRecord } from "@/lib/analytics-schema";
 
 const CHART_INITIALIZATION_TIMEOUT_MS = 20_000;
 
-const EChart = dynamic(() => import("echarts-for-react"), {
-  ssr: false,
-  loading: () => (
-    <div className="chart-loading" role="status">
-      Đang dựng biểu đồ…
-    </div>
-  ),
-});
+const EChart = dynamic(
+  () => import("@/components/safe-echarts").then((module) => module.SafeECharts),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="chart-loading" role="status">
+        Đang dựng biểu đồ…
+      </div>
+    ),
+  },
+);
 
 const palette = {
   blue: "#286cb6",
@@ -57,17 +60,21 @@ export function ChartPanel({
       Array.isArray(item.data) &&
       item.data.length > 0,
   );
-  const visibleOption: EChartsOption = hasData
-    ? option
-    : {
-        ...option,
-        title: {
-          text: "Không có dữ liệu trong phạm vi hiện tại",
-          left: "center",
-          top: "middle",
-          textStyle: { color: "#8795a5", fontSize: 12, fontWeight: 500 },
-        },
-      };
+  const visibleOption: EChartsOption = useMemo(
+    () =>
+      hasData
+        ? option
+        : {
+            ...option,
+            title: {
+              text: "Không có dữ liệu trong phạm vi hiện tại",
+              left: "center",
+              top: "middle",
+              textStyle: { color: "#8795a5", fontSize: 12, fontWeight: 500 },
+            },
+          },
+    [hasData, option],
+  );
   const [chartReady, setChartReady] = useState(false);
   const [chartTimedOut, setChartTimedOut] = useState(false);
   const markChartReady = useCallback(() => {
@@ -103,9 +110,8 @@ export function ChartPanel({
             option={visibleOption}
             onEvents={onEvents}
             onChartReady={markChartReady}
+            onChartError={() => setChartTimedOut(true)}
             style={{ height: "100%", width: "100%" }}
-            notMerge
-            opts={{ renderer: "canvas" }}
           />
         )}
       </div>
